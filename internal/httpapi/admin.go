@@ -1,0 +1,201 @@
+package httpapi
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+)
+
+func (a *API) getSecurityKeyInfo(w http.ResponseWriter, r *http.Request) {
+	info, err := a.secretManager().Info(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusServiceUnavailable, "SECRET_MANAGER_UNAVAILABLE", "secret manager is unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (a *API) rotateSecurityKey(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Confirmed bool `json:"confirmed"`
+	}
+	if err := decodeJSON(r, &input); err != nil || !input.Confirmed {
+		writeError(w, r, http.StatusBadRequest, "CONFIRMATION_REQUIRED", "key rotation requires confirmed=true")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	version, err := a.secretManager().Rotate(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusConflict, "KEY_ROTATION_UNAVAILABLE", err.Error())
+		return
+	}
+	a.audit(r.Context(), &user.ID, "rotate", "encryption_key", &user.ID, map[string]any{"key_version": version})
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "rotated", "keyVersion": version})
+}
+
+func (a *API) createInvitation(w http.ResponseWriter, r *http.Request) {
+	user, _ := currentUser(r.Context())
+	var input struct {
+		Email string `json:"email"`
+	}
+	if err := decodeJSON(r, &input); err != nil || strings.TrimSpace(input.Email) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "email is required")
+		return
+	}
+	token, err := newToken()
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	expiresAt := time.Now().UTC().Add(a.Config.InvitationTTL)
+	var id uuid.UUID
+	err = a.DB.QueryRow(r.Context(), `INSERT INTO invitations(email,token_hash,invited_by,expires_at) VALUES($1,$2,$3,$4) RETURNING id`, strings.TrimSpace(input.Email), tokenHash(token), user.ID, expiresAt).Scan(&id)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "create", "invitation", &id, map[string]any{"email": strings.TrimSpace(input.Email)})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "email": strings.TrimSpace(input.Email), "token": token, "expiresAt": expiresAt})
+}
+
+func (a *API) listUsers(w http.ResponseWriter, r *http.Request) {
+	rows, err := a.DB.Query(r.Context(), `SELECT id,email,display_name,role,status,created_at,updated_at FROM users ORDER BY created_at DESC LIMIT 200`)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		var id uuid.UUID
+		var email, name, role, status string
+		var createdAt, updatedAt time.Time
+		if err := rows.Scan(&id, &email, &name, &role, &status, &createdAt, &updatedAt); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		items = append(items, map[string]any{"id": id, "email": email, "displayName": name, "role": role, "status": status, "createdAt": createdAt, "updatedAt": updatedAt})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (a *API) updateUserStatus(w http.ResponseWriter, r *http.Request) {
+	targetID, err := uuid.Parse(chi.URLParam(r, "userID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid user id")
+		return
+	}
+	actor, _ := currentUser(r.Context())
+	var input struct {
+		Status string `json:"status"`
+	}
+	if err := decodeJSON(r, &input); err != nil || (input.Status != "active" && input.Status != "disabled") {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be active or disabled")
+		return
+	}
+	result, err := a.DB.Exec(r.Context(), `UPDATE users SET status=$1,updated_at=now() WHERE id=$2`, input.Status, targetID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "user not found")
+		return
+	}
+	if input.Status == "disabled" {
+		_, _ = a.DB.Exec(r.Context(), `UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1`, targetID)
+	}
+	a.audit(r.Context(), &actor.ID, "update_status", "user", &targetID, map[string]any{"status": input.Status})
+	writeJSON(w, http.StatusOK, map[string]any{"id": targetID, "status": input.Status})
+}
+
+func (a *API) listAuditEvents(w http.ResponseWriter, r *http.Request) {
+	user, _ := currentUser(r.Context())
+	query := `SELECT id,actor_id,action,resource_type,resource_id,result,request_id,created_at FROM audit_events WHERE actor_id=$1 ORDER BY created_at DESC LIMIT 200`
+	args := []any{user.ID}
+	if user.Role == "admin" {
+		query = `SELECT id,actor_id,action,resource_type,resource_id,result,request_id,created_at FROM audit_events ORDER BY created_at DESC LIMIT 500`
+		args = nil
+	}
+	rows, err := a.DB.Query(r.Context(), query, args...)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		var id uuid.UUID
+		var actorID *uuid.UUID
+		var resourceID *uuid.UUID
+		var action, resourceType, result string
+		var requestID *string
+		var createdAt time.Time
+		if err := rows.Scan(&id, &actorID, &action, &resourceType, &resourceID, &result, &requestID, &createdAt); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		items = append(items, map[string]any{"id": id, "actorId": actorID, "action": action, "resourceType": resourceType, "resourceId": resourceID, "result": result, "requestId": requestID, "createdAt": createdAt})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (a *API) dashboard(w http.ResponseWriter, r *http.Request) {
+	user, _ := currentUser(r.Context())
+	var cases, tasks, events int
+	if err := a.DB.QueryRow(r.Context(), `SELECT count(*) FROM cases c LEFT JOIN case_collaborations cc ON cc.case_id=c.id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE c.deleted_at IS NULL AND (c.owner_id=$1 OR cc.user_id IS NOT NULL) AND c.status='active'`, user.ID).Scan(&cases); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if err := a.DB.QueryRow(r.Context(), `SELECT count(*) FROM tasks t LEFT JOIN case_collaborations cc ON cc.case_id=t.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE (t.owner_id=$1 OR (cc.user_id IS NOT NULL AND t.visibility='collaborative')) AND t.status='pending'`, user.ID).Scan(&tasks); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if err := a.DB.QueryRow(r.Context(), `SELECT count(*) FROM calendar_events e LEFT JOIN case_collaborations cc ON cc.case_id=e.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE (e.owner_id=$1 OR (cc.user_id IS NOT NULL AND e.visibility='collaborative')) AND e.status='pending'`, user.ID).Scan(&events); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"activeCases": cases, "pendingTasks": tasks, "pendingEvents": events})
+}
+
+func (a *API) search(w http.ResponseWriter, r *http.Request) {
+	user, _ := currentUser(r.Context())
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	if query == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "total": 0})
+		return
+	}
+	rows, err := a.DB.Query(r.Context(), `
+		SELECT id, 'case' AS resource_type, title AS headline, coalesce(cause,'') AS summary, updated_at
+		FROM cases WHERE deleted_at IS NULL AND (owner_id=$1 OR EXISTS(SELECT 1 FROM case_collaborations WHERE case_id=cases.id AND user_id=$1 AND revoked_at IS NULL)) AND (title ILIKE '%'||$2||'%' OR cause ILIKE '%'||$2||'%')
+		UNION ALL
+		SELECT id, 'client', name, coalesce(email,''), updated_at FROM clients WHERE owner_id=$1 AND deleted_at IS NULL AND (name ILIKE '%'||$2||'%' OR email ILIKE '%'||$2||'%')
+		ORDER BY updated_at DESC LIMIT 100`, user.ID, query)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		var id uuid.UUID
+		var resourceType, headline, summary string
+		var updatedAt time.Time
+		if err := rows.Scan(&id, &resourceType, &headline, &summary, &updatedAt); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		items = append(items, map[string]any{"id": id, "resourceType": resourceType, "headline": headline, "summary": summary, "updatedAt": updatedAt})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+}
+
+func invitationTokenHash(token string) string {
+	hash := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(hash[:])
+}

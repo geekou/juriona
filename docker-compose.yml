@@ -1,0 +1,129 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-juriona}
+      POSTGRES_USER: ${POSTGRES_USER:-juriona}
+      POSTGRES_PASSWORD_FILE: /run/juriona/secrets/postgres-password
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - juriona-secrets:/run/juriona/secrets:ro
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  secrets-init:
+    image: juriona:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/usr/local/bin/juriona-init-secrets"]
+    volumes:
+      - juriona-secrets:/run/juriona/secrets
+    user: "0"
+    restart: "no"
+
+  migrate:
+    image: juriona:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/usr/local/bin/juriona-migrate"]
+    command: ["-command", "up"]
+    environment: &juriona-environment
+      JURIONA_ENV: ${JURIONA_ENV:-development}
+      JURIONA_DATABASE_URL: postgres://${POSTGRES_USER:-juriona}@postgres:5432/${POSTGRES_DB:-juriona}?sslmode=disable
+      JURIONA_DATABASE_PASSWORD_FILE: /run/juriona/secrets/postgres-password
+      JURIONA_FILE_STORAGE_DIR: /var/lib/juriona/files
+      JURIONA_BACKUP_DIR: /var/lib/juriona/backups
+      JURIONA_ENCRYPTION_KEY: ${JURIONA_ENCRYPTION_KEY:-}
+      JURIONA_ENCRYPTION_KEY_FILE: /run/juriona/secrets/encryption-key
+      JURIONA_SECRET_MANAGER: ${JURIONA_SECRET_MANAGER:-local}
+      VAULT_ADDR: ${VAULT_ADDR:-}
+      VAULT_TOKEN: ${VAULT_TOKEN:-}
+      VAULT_TRANSIT_KEY: ${VAULT_TRANSIT_KEY:-juriona}
+      VAULT_NAMESPACE: ${VAULT_NAMESPACE:-}
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    volumes:
+      - juriona-secrets:/run/juriona/secrets:ro
+    restart: "no"
+
+  api:
+    image: juriona:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/usr/local/bin/juriona-api"]
+    environment:
+      <<: *juriona-environment
+      JURIONA_HTTP_ADDR: ${JURIONA_HTTP_ADDR:-:9852}
+      JURIONA_DATABASE_PASSWORD_FILE: /run/juriona/secrets/postgres-password
+      JURIONA_ENCRYPTION_KEY_FILE: /run/juriona/secrets/encryption-key
+      JURIONA_OPENAPI_DOC_URL: ${JURIONA_OPENAPI_DOC_URL:-/openapi.yaml}
+      JURIONA_ACCESS_TOKEN_TTL: ${JURIONA_ACCESS_TOKEN_TTL:-15m}
+      JURIONA_REFRESH_TOKEN_TTL: ${JURIONA_REFRESH_TOKEN_TTL:-720h}
+      JURIONA_INVITATION_TTL: ${JURIONA_INVITATION_TTL:-72h}
+      JURIONA_MAX_UPLOAD_BYTES: ${JURIONA_MAX_UPLOAD_BYTES:-104857600}
+      JURIONA_CORS_ORIGINS: ${JURIONA_CORS_ORIGINS:-*}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+    ports:
+      - "${JURIONA_HTTP_PORT:-9852}:9852"
+    volumes:
+      - attachment-data:/var/lib/juriona/files
+      - backup-data:/var/lib/juriona/backups
+      - juriona-secrets:/run/juriona/secrets:ro
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9852/healthz >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    image: juriona:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/usr/local/bin/juriona-worker"]
+    environment:
+      <<: *juriona-environment
+      JURIONA_DATABASE_PASSWORD_FILE: /run/juriona/secrets/postgres-password
+      JURIONA_ENCRYPTION_KEY_FILE: /run/juriona/secrets/encryption-key
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+    volumes:
+      - attachment-data:/var/lib/juriona/files
+      - backup-data:/var/lib/juriona/backups
+      - juriona-secrets:/run/juriona/secrets:ro
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  attachment-data:
+  backup-data:
+  juriona-secrets:

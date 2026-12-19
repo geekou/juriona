@@ -1,0 +1,52 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.secret
+*.key
+
+# Build output and binaries
+bin/
+build/
+dist/
+out/
+*.exe
+*.dll
+*.so
+*.dylib
+juriona-api
+juriona-worker
+juriona-migrate
+juriona-admin
+
+# Local application data
+data/
+uploads/
+attachments/
+backups/
+*.dump
+*.dump.*
+*.backup
+*.backup.*
+*.enc
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+.cache/
+*.tmp
+*.swp
+
+# IDE and OS files
+.idea/
+.vscode/
+*.code-workspace
+.DS_Store
+Thumbs.db
+
+# Coverage and test artifacts
+coverage.out
+coverage.html
+*.test

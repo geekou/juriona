@@ -1,0 +1,399 @@
+package httpapi
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+)
+
+func (a *API) listDocuments(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	user, _ := currentUser(r.Context())
+	rows, err := a.DB.Query(r.Context(), `SELECT d.id,d.owner_id,d.title,d.visibility,d.download_allowed,d.created_at,d.updated_at,v.id,v.version_number,v.original_filename,v.content_type,v.byte_size,v.sha256,v.scan_status,v.created_at FROM documents d LEFT JOIN LATERAL (SELECT * FROM document_versions WHERE document_id=d.id ORDER BY version_number DESC LIMIT 1) v ON true WHERE d.case_id=$1 AND d.deleted_at IS NULL AND (d.owner_id=$2 OR d.visibility='shared') ORDER BY d.updated_at DESC`, caseID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, ownerID uuid.UUID
+		var title, visibility string
+		var downloadAllowed bool
+		var createdAt, updatedAt time.Time
+		var versionID *uuid.UUID
+		var versionNumber *int
+		var filename, contentType string
+		var scanStatus *string
+		var byteSize *int64
+		var sha256sum *string
+		var versionCreatedAt *time.Time
+		if err := rows.Scan(&id, &ownerID, &title, &visibility, &downloadAllowed, &createdAt, &updatedAt, &versionID, &versionNumber, &filename, &contentType, &byteSize, &sha256sum, &scanStatus, &versionCreatedAt); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		if ownerID != user.ID && visibility != "shared" {
+			continue
+		}
+		items = append(items, map[string]any{"id": id, "ownerId": ownerID, "title": title, "visibility": visibility, "downloadAllowed": downloadAllowed, "createdAt": createdAt, "updatedAt": updatedAt, "latestVersion": map[string]any{"id": versionID, "versionNumber": versionNumber, "filename": filename, "contentType": contentType, "byteSize": byteSize, "sha256": sha256sum, "scanStatus": scanStatus, "createdAt": versionCreatedAt}})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (a *API) uploadDocument(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	user, _ := currentUser(r.Context())
+	if err := r.ParseMultipartForm(a.Config.MaxUploadBytes); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_MULTIPART", "multipart form is invalid")
+		return
+	}
+	title := strings.TrimSpace(r.FormValue("title"))
+	visibility := strings.TrimSpace(r.FormValue("visibility"))
+	if title == "" {
+		title = "未命名文档"
+	}
+	if visibility == "" {
+		visibility = "private"
+	}
+	downloadAllowed := r.FormValue("downloadAllowed") == "true"
+	if visibility != "private" && visibility != "shared" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or shared")
+		return
+	}
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner && visibility != "shared" {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "a collaborator can only add shared documents")
+		return
+	}
+	if !owner {
+		// A collaborator may make a document visible to the case, but the owner
+		// controls whether the collaborator can download it.
+		downloadAllowed = false
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "FILE_REQUIRED", "file is required")
+		return
+	}
+	defer file.Close()
+	if header.Size > a.Config.MaxUploadBytes {
+		writeError(w, r, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "file exceeds upload limit")
+		return
+	}
+	contentID := uuid.New()
+	storagePath := pathForStorage(a.Config.FileStorageDir, contentID)
+	if err := ensureStoragePath(storagePath); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	destination, err := os.OpenFile(storagePath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	hash := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(destination, hash), io.LimitReader(file, a.Config.MaxUploadBytes+1))
+	closeErr := destination.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(storagePath)
+		if copyErr != nil {
+			writeServerError(w, r, copyErr)
+		} else {
+			writeServerError(w, r, closeErr)
+		}
+		return
+	}
+	if written > a.Config.MaxUploadBytes {
+		_ = os.Remove(storagePath)
+		writeError(w, r, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "file exceeds upload limit")
+		return
+	}
+	var documentID, versionID uuid.UUID
+	tx, err := a.DB.Begin(r.Context())
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(r.Context())
+	err = tx.QueryRow(r.Context(), `INSERT INTO documents(case_id,owner_id,title,visibility,download_allowed) VALUES($1,$2,$3,$4,$5) RETURNING id`, caseID, user.ID, title, visibility, downloadAllowed).Scan(&documentID)
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	err = tx.QueryRow(r.Context(), `INSERT INTO document_versions(document_id,version_number,storage_key,original_filename,content_type,byte_size,sha256,uploaded_by,scan_status) VALUES($1,1,$2,$3,$4,$5,$6,$7,'pending') RETURNING id`, documentID, filepath.ToSlash(filepath.Join(contentID.String()[:2], contentID.String())), safeFilename(header.Filename), header.Header.Get("Content-Type"), written, hex.EncodeToString(hash.Sum(nil)), user.ID).Scan(&versionID)
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	var scanJobID uuid.UUID
+	if err = tx.QueryRow(r.Context(), `INSERT INTO file_scans(document_version_id,status) VALUES($1,'queued') RETURNING id`, versionID).Scan(&scanJobID); err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	var queueJobID uuid.UUID
+	if err = tx.QueryRow(r.Context(), `INSERT INTO jobs(kind,owner_id,payload) VALUES('file_scan',$1,$2) RETURNING id`, user.ID, mustJSON(map[string]any{"versionId": versionID, "scanId": scanJobID})).Scan(&queueJobID); err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "create", "document", &documentID, map[string]any{"case_id": caseID, "version_id": versionID, "visibility": visibility})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": documentID, "versionId": versionID, "size": written, "sha256": hex.EncodeToString(hash.Sum(nil)), "scanStatus": "pending", "scanJobId": queueJobID})
+}
+
+func (a *API) getDocument(w http.ResponseWriter, r *http.Request) {
+	documentID, err := uuid.Parse(chi.URLParam(r, "documentID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid document id")
+		return
+	}
+	caseID, err := a.documentCaseID(r, documentID)
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	var ownerID uuid.UUID
+	var title, visibility string
+	var downloadAllowed bool
+	var createdAt, updatedAt time.Time
+	user, _ := currentUser(r.Context())
+	err = a.DB.QueryRow(r.Context(), `SELECT owner_id,title,visibility,download_allowed,created_at,updated_at FROM documents WHERE id=$1 AND deleted_at IS NULL AND (owner_id=$2 OR visibility='shared')`, documentID, user.ID).Scan(&ownerID, &title, &visibility, &downloadAllowed, &createdAt, &updatedAt)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": documentID, "caseId": caseID, "ownerId": ownerID, "title": title, "visibility": visibility, "downloadAllowed": downloadAllowed, "createdAt": createdAt, "updatedAt": updatedAt})
+}
+
+func (a *API) updateDocument(w http.ResponseWriter, r *http.Request) {
+	documentID, err := uuid.Parse(chi.URLParam(r, "documentID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid document id")
+		return
+	}
+	caseID, err := a.documentCaseID(r, documentID)
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	var input struct {
+		Title           *string `json:"title"`
+		Visibility      *string `json:"visibility"`
+		DownloadAllowed *bool   `json:"downloadAllowed"`
+	}
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid document body")
+		return
+	}
+	if input.Visibility != nil && *input.Visibility != "private" && *input.Visibility != "shared" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or shared")
+		return
+	}
+	result, err := a.DB.Exec(r.Context(), `UPDATE documents SET title=COALESCE($1,title),visibility=COALESCE($2,visibility),download_allowed=COALESCE($3,download_allowed),updated_at=now() WHERE id=$4 AND owner_id=$5 AND deleted_at IS NULL`, input.Title, input.Visibility, input.DownloadAllowed, documentID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "update", "document", &documentID, nil)
+	a.getDocument(w, r)
+}
+
+func (a *API) uploadDocumentVersion(w http.ResponseWriter, r *http.Request) {
+	documentID, err := uuid.Parse(chi.URLParam(r, "documentID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid document id")
+		return
+	}
+	caseID, err := a.documentCaseID(r, documentID)
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	user, _ := currentUser(r.Context())
+	var ownerID uuid.UUID
+	var visibility string
+	if err := a.DB.QueryRow(r.Context(), `SELECT owner_id,visibility FROM documents WHERE id=$1 AND deleted_at IS NULL`, documentID).Scan(&ownerID, &visibility); err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	if ownerID != user.ID && visibility != "shared" {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	if err := r.ParseMultipartForm(a.Config.MaxUploadBytes); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_MULTIPART", "multipart form is invalid")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "FILE_REQUIRED", "file is required")
+		return
+	}
+	defer file.Close()
+	contentID := uuid.New()
+	storagePath := pathForStorage(a.Config.FileStorageDir, contentID)
+	if err := ensureStoragePath(storagePath); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	destination, err := os.OpenFile(storagePath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	hash := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(destination, hash), io.LimitReader(file, a.Config.MaxUploadBytes+1))
+	closeErr := destination.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(storagePath)
+		if copyErr != nil {
+			writeServerError(w, r, copyErr)
+		} else {
+			writeServerError(w, r, closeErr)
+		}
+		return
+	}
+	if written > a.Config.MaxUploadBytes {
+		_ = os.Remove(storagePath)
+		writeError(w, r, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "file exceeds upload limit")
+		return
+	}
+	tx, err := a.DB.Begin(r.Context())
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(r.Context())
+	var versionID uuid.UUID
+	err = tx.QueryRow(r.Context(), `INSERT INTO document_versions(document_id,version_number,storage_key,original_filename,content_type,byte_size,sha256,uploaded_by,scan_status) SELECT $1,COALESCE(MAX(version_number),0)+1,$2,$3,$4,$5,$6,$7,'pending' FROM document_versions WHERE document_id=$1 RETURNING id`, documentID, filepath.ToSlash(filepath.Join(contentID.String()[:2], contentID.String())), safeFilename(header.Filename), header.Header.Get("Content-Type"), written, hex.EncodeToString(hash.Sum(nil)), user.ID).Scan(&versionID)
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	var scanJobID uuid.UUID
+	if err = tx.QueryRow(r.Context(), `INSERT INTO file_scans(document_version_id,status) VALUES($1,'queued') RETURNING id`, versionID).Scan(&scanJobID); err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	var queueJobID uuid.UUID
+	if err = tx.QueryRow(r.Context(), `INSERT INTO jobs(kind,owner_id,payload) VALUES('file_scan',$1,$2) RETURNING id`, user.ID, mustJSON(map[string]any{"versionId": versionID, "scanId": scanJobID})).Scan(&queueJobID); err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "create", "document_version", &versionID, map[string]any{"document_id": documentID, "case_id": caseID})
+	writeJSON(w, http.StatusCreated, map[string]any{"documentId": documentID, "versionId": versionID, "size": written, "sha256": hex.EncodeToString(hash.Sum(nil)), "scanStatus": "pending", "scanJobId": queueJobID})
+}
+
+func (a *API) downloadDocument(w http.ResponseWriter, r *http.Request) {
+	documentID, err := uuid.Parse(chi.URLParam(r, "documentID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid document id")
+		return
+	}
+	caseID, err := a.documentCaseID(r, documentID)
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	user, _ := currentUser(r.Context())
+	var storageKey, filename, contentType string
+	var ownerID uuid.UUID
+	var visibility, scanStatus string
+	var downloadAllowed bool
+	err = a.DB.QueryRow(r.Context(), `SELECT d.owner_id,d.visibility,d.download_allowed,v.storage_key,v.original_filename,v.content_type,v.scan_status FROM documents d JOIN LATERAL (SELECT * FROM document_versions WHERE document_id=d.id ORDER BY version_number DESC LIMIT 1) v ON true WHERE d.id=$1 AND d.deleted_at IS NULL`, documentID).Scan(&ownerID, &visibility, &downloadAllowed, &storageKey, &filename, &contentType, &scanStatus)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	caseOwner, ownerErr := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if ownerErr != nil {
+		writeServerError(w, r, ownerErr)
+		return
+	}
+	if scanStatus != "passed" || (!caseOwner && ownerID != user.ID && (visibility != "shared" || !downloadAllowed)) {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "document download is not allowed")
+		return
+	}
+	path := filepath.Join(a.Config.FileStorageDir, filepath.FromSlash(storageKey))
+	file, err := os.Open(path)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "FILE_NOT_FOUND", "document content is not available")
+		return
+	}
+	defer file.Close()
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", urlPathEscape(filename)))
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, filename, time.Time{}, file)
+}
+
+func (a *API) documentCaseID(r *http.Request, documentID uuid.UUID) (uuid.UUID, error) {
+	var caseID uuid.UUID
+	err := a.DB.QueryRow(r.Context(), `SELECT case_id FROM documents WHERE id=$1 AND deleted_at IS NULL`, documentID).Scan(&caseID)
+	return caseID, err
+}
+
+func urlPathEscape(value string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(value, " ", "%20"), "#", "%23")
+}
+
+func safeFilename(value string) string {
+	value = filepath.Base(strings.TrimSpace(value))
+	value = strings.Map(func(character rune) rune {
+		if character == '\r' || character == '\n' || character < 0x20 || character == 0x7f {
+			return -1
+		}
+		return character
+	}, value)
+	value = strings.NewReplacer(`"`, "_", "'", "_", `\`, "_").Replace(value)
+	if value == "" || value == "." || value == ".." || value == string(filepath.Separator) {
+		return "document"
+	}
+	return value
+}

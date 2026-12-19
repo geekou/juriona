@@ -1,0 +1,417 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+type caseInput struct {
+	Title        string `json:"title"`
+	Cause        string `json:"cause"`
+	BusinessType string `json:"businessType"`
+	Stage        string `json:"stage"`
+	CourtName    string `json:"courtName"`
+	PrivateNotes string `json:"privateNotes"`
+}
+
+func (a *API) listCases(w http.ResponseWriter, r *http.Request) {
+	user, _ := currentUser(r.Context())
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	rows, err := a.DB.Query(r.Context(), `
+		SELECT c.id, c.owner_id, c.title, coalesce(c.cause,''), c.business_type, c.stage,
+		c.status, coalesce(c.court_name,''), c.created_at, c.updated_at,
+		(c.owner_id = $1) AS is_owner
+		FROM cases c
+		LEFT JOIN case_collaborations cc ON cc.case_id = c.id AND cc.user_id = $1 AND cc.revoked_at IS NULL
+		WHERE c.deleted_at IS NULL AND (c.owner_id = $1 OR cc.user_id IS NOT NULL)
+		AND ($2 = '' OR c.status = $2)
+		AND ($3 = '' OR (c.title || ' ' || coalesce(c.cause,'')) ILIKE '%' || $3 || '%')
+		ORDER BY c.updated_at DESC LIMIT 100`, user.ID, status, query)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	result := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, ownerID uuid.UUID
+		var title, cause, businessType, stage, caseStatus, courtName string
+		var createdAt, updatedAt time.Time
+		var owner bool
+		if err := rows.Scan(&id, &ownerID, &title, &cause, &businessType, &stage, &caseStatus, &courtName, &createdAt, &updatedAt, &owner); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		result = append(result, map[string]any{
+			"id": id, "ownerId": ownerID, "title": title, "cause": cause,
+			"businessType": businessType, "stage": stage, "status": caseStatus,
+			"courtName": courtName, "createdAt": createdAt, "updatedAt": updatedAt,
+			"isOwner": owner,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": result, "nextCursor": nil})
+}
+
+func (a *API) createCase(w http.ResponseWriter, r *http.Request) {
+	user, _ := currentUser(r.Context())
+	var input caseInput
+	if err := decodeJSON(r, &input); err != nil || strings.TrimSpace(input.Title) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "title is required")
+		return
+	}
+	if input.BusinessType == "" {
+		input.BusinessType = "consultation"
+	}
+	if input.Stage == "" {
+		input.Stage = "intake"
+	}
+	var id uuid.UUID
+	err := a.DB.QueryRow(r.Context(), `INSERT INTO cases(owner_id,title,cause,business_type,stage,court_name,private_notes) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`, user.ID, strings.TrimSpace(input.Title), input.Cause, input.BusinessType, input.Stage, input.CourtName, input.PrivateNotes).Scan(&id)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "create", "case", &id, nil)
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id})
+}
+
+func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	user, _ := currentUser(r.Context())
+	var item map[string]any
+	var ownerID uuid.UUID
+	var title, cause, businessType, stage, status, courtName, privateNotes string
+	var createdAt, updatedAt time.Time
+	err = a.DB.QueryRow(r.Context(), `SELECT owner_id,title,coalesce(cause,''),business_type,stage,status,coalesce(court_name,''),coalesce(private_notes,''),created_at,updated_at FROM cases WHERE id = $1 AND deleted_at IS NULL`, caseID).Scan(&ownerID, &title, &cause, &businessType, &stage, &status, &courtName, &privateNotes, &createdAt, &updatedAt)
+	if err == pgx.ErrNoRows {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	item = map[string]any{"id": caseID, "ownerId": ownerID, "title": title, "cause": cause, "businessType": businessType, "stage": stage, "status": status, "courtName": courtName, "createdAt": createdAt, "updatedAt": updatedAt}
+	if ownerID == user.ID {
+		item["privateNotes"] = privateNotes
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (a *API) updateCase(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	user, _ := currentUser(r.Context())
+	var input caseInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid case body")
+		return
+	}
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner && input.PrivateNotes != "" {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "private notes are only available to the owner")
+		return
+	}
+	if owner {
+		_, err = a.DB.Exec(r.Context(), `UPDATE cases SET title=COALESCE(NULLIF($1,''),title), cause=COALESCE(NULLIF($2,''),cause), business_type=COALESCE(NULLIF($3,''),business_type), stage=COALESCE(NULLIF($4,''),stage), court_name=COALESCE(NULLIF($5,''),court_name), private_notes=CASE WHEN $6 IS NULL THEN private_notes ELSE $6 END, version=version+1, updated_at=now() WHERE id=$7 AND deleted_at IS NULL`, input.Title, input.Cause, input.BusinessType, input.Stage, input.CourtName, nullableString(input.PrivateNotes), caseID)
+	} else {
+		_, err = a.DB.Exec(r.Context(), `UPDATE cases SET title=COALESCE(NULLIF($1,''),title), cause=COALESCE(NULLIF($2,''),cause), business_type=COALESCE(NULLIF($3,''),business_type), stage=COALESCE(NULLIF($4,''),stage), court_name=COALESCE(NULLIF($5,''),court_name), version=version+1, updated_at=now() WHERE id=$6 AND deleted_at IS NULL`, input.Title, input.Cause, input.BusinessType, input.Stage, input.CourtName, caseID)
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "update", "case", &caseID, map[string]any{"owner": owner})
+	a.getCase(w, r)
+}
+
+func nullableString(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+func (a *API) closeCase(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		return
+	}
+	_, err = a.DB.Exec(r.Context(), `UPDATE cases SET status='closed', closed_at=now(), version=version+1, updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "close", "case", &caseID, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"id": caseID, "status": "closed"})
+}
+
+func (a *API) listCollaborators(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	rows, err := a.DB.Query(r.Context(), `SELECT cc.user_id,u.email,u.display_name,cc.can_download_documents,cc.granted_at FROM case_collaborations cc JOIN users u ON u.id=cc.user_id WHERE cc.case_id=$1 AND cc.revoked_at IS NULL ORDER BY cc.granted_at`, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	for rows.Next() {
+		var userID uuid.UUID
+		var email, name string
+		var canDownload bool
+		var grantedAt time.Time
+		if err := rows.Scan(&userID, &email, &name, &canDownload, &grantedAt); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		items = append(items, map[string]any{"userId": userID, "email": email, "displayName": name, "canDownloadDocuments": canDownload, "grantedAt": grantedAt})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (a *API) addCollaborator(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	ownerUser, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), ownerUser.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		return
+	}
+	var input struct {
+		Email                string `json:"email"`
+		CanDownloadDocuments bool   `json:"canDownloadDocuments"`
+	}
+	if err := decodeJSON(r, &input); err != nil || strings.TrimSpace(input.Email) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "email is required")
+		return
+	}
+	var collaboratorID uuid.UUID
+	err = a.DB.QueryRow(r.Context(), `SELECT id FROM users WHERE lower(email)=lower($1) AND role='lawyer' AND status='active'`, strings.TrimSpace(input.Email)).Scan(&collaboratorID)
+	if err == pgx.ErrNoRows {
+		writeError(w, r, http.StatusNotFound, "USER_NOT_FOUND", "active lawyer not found")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if collaboratorID == ownerUser.ID {
+		writeError(w, r, http.StatusBadRequest, "INVALID_COLLABORATOR", "owner cannot be a collaborator")
+		return
+	}
+	_, err = a.DB.Exec(r.Context(), `INSERT INTO case_collaborations(case_id,user_id,granted_by,can_download_documents,revoked_at) VALUES($1,$2,$3,$4,NULL) ON CONFLICT(case_id,user_id) DO UPDATE SET granted_by=EXCLUDED.granted_by,can_download_documents=EXCLUDED.can_download_documents,granted_at=now(),revoked_at=NULL`, caseID, collaboratorID, ownerUser.ID, input.CanDownloadDocuments)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &ownerUser.ID, "grant", "case_collaboration", &caseID, map[string]any{"user_id": collaboratorID, "can_download_documents": input.CanDownloadDocuments})
+	writeJSON(w, http.StatusCreated, map[string]any{"caseId": caseID, "userId": collaboratorID, "canDownloadDocuments": input.CanDownloadDocuments})
+}
+
+func (a *API) removeCollaborator(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	collaboratorID, err := uuid.Parse(chi.URLParam(r, "userID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid user id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		return
+	}
+	_, err = a.DB.Exec(r.Context(), `UPDATE case_collaborations SET revoked_at=now() WHERE case_id=$1 AND user_id=$2 AND revoked_at IS NULL`, caseID, collaboratorID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "revoke", "case_collaboration", &caseID, map[string]any{"user_id": collaboratorID})
+	_, _ = a.DB.Exec(r.Context(), `UPDATE transcriptions SET status='failed',error_message='case collaboration was revoked',updated_at=now() WHERE case_id=$1 AND owner_id=$2 AND status IN ('queued','running')`, caseID, collaboratorID)
+	_, _ = a.DB.Exec(r.Context(), `UPDATE document_ai_jobs j SET status='failed',error_message='case collaboration was revoked',completed_at=now() FROM documents d WHERE d.id=j.document_id AND d.case_id=$1 AND j.owner_id=$2 AND j.status IN ('queued','running')`, caseID, collaboratorID)
+	runningRows, queryErr := a.DB.Query(r.Context(), `SELECT id FROM ai_runs WHERE case_id=$1 AND user_id=$2 AND status IN ('queued','running')`, caseID, collaboratorID)
+	if queryErr == nil {
+		defer runningRows.Close()
+		for runningRows.Next() {
+			var runID uuid.UUID
+			if runningRows.Scan(&runID) == nil {
+				if cancelValue, ok := aiRunCancels.Load(runID.String()); ok {
+					cancelValue.(context.CancelFunc)()
+				}
+				a.finishAIRun(r.Context(), runID, "CASE_ACCESS_REVOKED", "case collaboration was revoked")
+			}
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type partyInput struct {
+	Name          string         `json:"name"`
+	PartyRole     string         `json:"partyRole"`
+	ClientID      *uuid.UUID     `json:"clientId"`
+	NecessaryData map[string]any `json:"necessaryData"`
+}
+
+func (a *API) listParties(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	rows, err := a.DB.Query(r.Context(), `SELECT id,name,party_role,client_id,necessary_fields,created_at,updated_at FROM case_parties WHERE case_id=$1 ORDER BY created_at`, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	for rows.Next() {
+		var id uuid.UUID
+		var name, role string
+		var clientID *uuid.UUID
+		var fields []byte
+		var createdAt, updatedAt time.Time
+		if err := rows.Scan(&id, &name, &role, &clientID, &fields, &createdAt, &updatedAt); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		visibleClientID := clientID
+		user, _ := currentUser(r.Context())
+		if clientID != nil && !a.clientOwnedBy(r, user.ID, *clientID) {
+			visibleClientID = nil
+		}
+		items = append(items, map[string]any{"id": id, "name": name, "partyRole": role, "clientId": visibleClientID, "necessaryData": rawJSON(fields), "createdAt": createdAt, "updatedAt": updatedAt})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (a *API) createParty(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	var input partyInput
+	if err := decodeJSON(r, &input); err != nil || strings.TrimSpace(input.Name) == "" || strings.TrimSpace(input.PartyRole) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "name and partyRole are required")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	if input.ClientID != nil && !a.clientOwnedBy(r, user.ID, *input.ClientID) {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "client not found")
+		return
+	}
+	data := mustJSON(input.NecessaryData)
+	var id uuid.UUID
+	err = a.DB.QueryRow(r.Context(), `INSERT INTO case_parties(case_id,client_id,name,party_role,necessary_fields) VALUES($1,$2,$3,$4,$5) RETURNING id`, caseID, input.ClientID, strings.TrimSpace(input.Name), strings.TrimSpace(input.PartyRole), data).Scan(&id)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "create", "case_party", &id, map[string]any{"case_id": caseID})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id})
+}
+
+func (a *API) updateParty(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	partyID, err := uuid.Parse(chi.URLParam(r, "partyID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid party id")
+		return
+	}
+	var input partyInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid party body")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	if input.ClientID != nil && !a.clientOwnedBy(r, user.ID, *input.ClientID) {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "client not found")
+		return
+	}
+	_, err = a.DB.Exec(r.Context(), `UPDATE case_parties SET name=COALESCE(NULLIF($1,''),name),party_role=COALESCE(NULLIF($2,''),party_role),client_id=COALESCE($3,client_id),necessary_fields=CASE WHEN $4::jsonb IS NULL THEN necessary_fields ELSE $4 END,updated_at=now() WHERE id=$5 AND case_id=$6`, input.Name, input.PartyRole, input.ClientID, nullableJSON(input.NecessaryData), partyID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "update", "case_party", &partyID, map[string]any{"case_id": caseID})
+	writeJSON(w, http.StatusOK, map[string]any{"id": partyID})
+}
+
+func (a *API) clientOwnedBy(r *http.Request, userID, clientID uuid.UUID) bool {
+	var exists bool
+	err := a.DB.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL)`, clientID, userID).Scan(&exists)
+	return err == nil && exists
+}
+
+func nullableJSON(value map[string]any) any {
+	if value == nil {
+		return nil
+	}
+	return mustJSON(value)
+}
+
+func rawJSON(value []byte) any {
+	if len(value) == 0 {
+		return map[string]any{}
+	}
+	return json.RawMessage(value)
+}
+
+func mustJSON(value any) []byte {
+	if value == nil {
+		return []byte(`{}`)
+	}
+	data, _ := json.Marshal(value)
+	return data
+}
+
+var _ = pgx.ErrNoRows
