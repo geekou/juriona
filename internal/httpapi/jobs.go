@@ -39,10 +39,16 @@ func (a *API) workerLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = a.claimOneJob(ctx)
+			if err := a.claimOneJob(ctx); err != nil {
+				a.Logger.Error("claim background job", "error", err)
+			}
 		case <-cleanupTicker.C:
-			_ = a.cleanupExpiredExternalFiles(ctx)
-			_ = a.cleanupRetainedAudio(ctx)
+			if err := a.cleanupExpiredExternalFiles(ctx); err != nil {
+				a.Logger.Error("cleanup expired external files", "error", err)
+			}
+			if err := a.cleanupRetainedAudio(ctx); err != nil {
+				a.Logger.Error("cleanup retained audio", "error", err)
+			}
 		}
 	}
 }
@@ -56,47 +62,77 @@ func (a *API) claimOneJob(ctx context.Context) error {
 	var id uuid.UUID
 	var kind string
 	var payload []byte
+	var leaseToken = uuid.New()
 	err = tx.QueryRow(ctx, `SELECT id,kind,payload FROM jobs WHERE (status='queued' AND available_at<=now()) OR (status='running' AND locked_at<now()-interval '30 minutes') ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id, &kind, &payload)
 	if err != nil {
-		return nil
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE jobs SET status='running',locked_at=now(),attempts=attempts+1,error_message=NULL WHERE id=$1`, id); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE jobs SET status='running',locked_at=now(),lease_token=$2,attempts=attempts+1,error_message=NULL WHERE id=$1`, id, leaseToken); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	go a.runJob(context.Background(), id, kind, payload)
+	go a.runJob(ctx, id, leaseToken, kind, payload)
 	return nil
 }
 
-func (a *API) runJob(ctx context.Context, jobID uuid.UUID, kind string, payload []byte) {
+func (a *API) runJob(ctx context.Context, jobID, leaseToken uuid.UUID, kind string, payload []byte) {
+	jobCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	workCtx, stopHeartbeat := context.WithCancel(jobCtx)
+	defer stopHeartbeat()
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-workCtx.Done():
+				return
+			case <-ticker.C:
+				var renewed bool
+				if err := a.DB.QueryRow(workCtx, `UPDATE jobs SET locked_at=now() WHERE id=$1 AND lease_token=$2 AND status='running' RETURNING true`, jobID, leaseToken).Scan(&renewed); err != nil || !renewed {
+					stopHeartbeat()
+					return
+				}
+			}
+		}
+	}()
 	var err error
 	switch kind {
 	case "export":
-		err = a.runExportJob(ctx, payload)
+		err = a.runExportJob(workCtx, payload)
 	case "transcription":
-		err = a.runTranscriptionJob(ctx, payload)
+		err = a.runTranscriptionJob(workCtx, payload)
 	case "backup":
-		err = a.runBackupJob(ctx, payload)
+		err = a.runBackupJob(workCtx, payload)
 	case "restore":
-		err = a.runRestoreJob(ctx, payload)
+		err = a.runRestoreJob(workCtx, payload)
 	case "file_scan":
-		err = a.runFileScanJob(ctx, payload)
+		err = a.runFileScanJob(workCtx, payload)
 	case "document_ocr":
-		err = a.runDocumentOCRJob(ctx, payload)
+		err = a.runDocumentOCRJob(workCtx, payload)
 	default:
 		err = fmt.Errorf("unknown job kind %q", kind)
 	}
+	finalCtx := workCtx
+	var finalCancel context.CancelFunc
+	if workCtx.Err() != nil {
+		finalCtx, finalCancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer finalCancel()
+	}
 	if err != nil {
 		var status string
-		_ = a.DB.QueryRow(ctx, `UPDATE jobs SET status=CASE WHEN attempts<3 THEN 'queued' ELSE 'failed' END,error_message=$1,available_at=now()+interval '5 seconds' WHERE id=$2 RETURNING status`, err.Error(), jobID).Scan(&status)
+		_ = a.DB.QueryRow(finalCtx, `UPDATE jobs SET status=CASE WHEN attempts<3 THEN 'queued' ELSE 'failed' END,error_message=$1,available_at=now()+interval '5 seconds' WHERE id=$2 AND lease_token=$3 RETURNING status`, err.Error(), jobID, leaseToken).Scan(&status)
 		if status == "failed" {
-			a.markResourceJobFailed(ctx, kind, payload, err.Error())
+			a.markResourceJobFailed(finalCtx, kind, payload, err.Error())
 		}
 		return
 	}
-	_, _ = a.DB.Exec(ctx, `UPDATE jobs SET status='completed',completed_at=now() WHERE id=$1`, jobID)
+	_, _ = a.DB.Exec(finalCtx, `UPDATE jobs SET status='completed',completed_at=now() WHERE id=$1 AND lease_token=$2`, jobID, leaseToken)
 }
 
 func (a *API) markResourceJobFailed(ctx context.Context, kind string, payload []byte, message string) {

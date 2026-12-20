@@ -165,9 +165,13 @@ func (a *API) closeCase(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
 	}
-	_, err = a.DB.Exec(r.Context(), `UPDATE cases SET status='closed', closed_at=now(), version=version+1, updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, caseID)
+	result, err := a.DB.Exec(r.Context(), `UPDATE cases SET status='closed', closed_at=now(), version=version+1, updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, caseID)
 	if err != nil {
 		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
 	}
 	a.audit(r.Context(), &user.ID, "close", "case", &caseID, nil)

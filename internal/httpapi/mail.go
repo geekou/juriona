@@ -216,11 +216,6 @@ func (a *API) getMailMessage(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) sendMailMessage(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	email, _, smtpAddr, code, err := a.mailCredentials(r)
-	if err != nil {
-		writeError(w, r, http.StatusNotFound, "MAIL_NOT_CONFIGURED", "mail profile is not configured")
-		return
-	}
 	var input struct {
 		To        []string `json:"to"`
 		Cc        []string `json:"cc"`
@@ -240,15 +235,21 @@ func (a *API) sendMailMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "MAIL_CONFIRMATION_REQUIRED", "sending email requires confirmed=true")
 		return
 	}
+	email, _, smtpAddr, code, err := a.mailCredentials(r)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "MAIL_NOT_CONFIGURED", "mail profile is not configured")
+		return
+	}
 	recipients := append(append([]string{}, input.To...), input.Cc...)
 	auth := smtp.PlainAuth("", email, code, strings.Split(smtpAddr, ":")[0])
 	raw := []byte("From: " + email + "\r\nTo: " + strings.Join(input.To, ", ") + "\r\nSubject: " + input.Subject + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + input.Body + "\r\n")
 	host := strings.Split(smtpAddr, ":")[0]
-	conn, err := tls.Dial("tcp", smtpAddr, &tls.Config{ServerName: host})
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 8 * time.Second}, "tcp", smtpAddr, &tls.Config{ServerName: host})
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "MAIL_SMTP_UNAVAILABLE", "failed to connect to SMTP")
 		return
 	}
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		conn.Close()

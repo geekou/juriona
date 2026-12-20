@@ -84,29 +84,11 @@ func (a *API) confirmWriteProposal(w http.ResponseWriter, r *http.Request) {
 	var caseID *uuid.UUID
 	var version int
 	var status string
-	err = a.DB.QueryRow(r.Context(), `SELECT action,payload,case_id,version,status FROM ai_write_proposals WHERE id=$1 AND user_id=$2 AND expires_at>now()`, proposalID, user.ID).Scan(&action, &payload, &caseID, &version, &status)
-	if err != nil {
-		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "proposal not found or expired")
-		return
-	}
-	if status != "pending" {
-		writeError(w, r, http.StatusConflict, "PROPOSAL_NOT_PENDING", "proposal is not pending")
-		return
-	}
-	if caseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *caseID) {
-		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "proposal not found")
-		return
-	}
 	var input struct {
 		Version int `json:"version"`
 	}
-	if err := decodeJSON(r, &input); err != nil || input.Version != version {
+	if err := decodeJSON(r, &input); err != nil {
 		writeError(w, r, http.StatusConflict, "PROPOSAL_VERSION_CONFLICT", "proposal version changed")
-		return
-	}
-	var data map[string]any
-	if err := json.Unmarshal(payload, &data); err != nil {
-		writeError(w, r, http.StatusInternalServerError, "PROPOSAL_INVALID", "proposal payload is invalid")
 		return
 	}
 	tx, err := a.DB.Begin(r.Context())
@@ -115,6 +97,35 @@ func (a *API) confirmWriteProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	err = tx.QueryRow(r.Context(), `SELECT action,payload,case_id,version,status FROM ai_write_proposals WHERE id=$1 AND user_id=$2 AND expires_at>now() FOR UPDATE`, proposalID, user.ID).Scan(&action, &payload, &caseID, &version, &status)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "proposal not found or expired")
+		return
+	}
+	if status != "pending" {
+		writeError(w, r, http.StatusConflict, "PROPOSAL_NOT_PENDING", "proposal is not pending")
+		return
+	}
+	if caseID != nil {
+		var allowed bool
+		if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM cases WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL UNION ALL SELECT 1 FROM case_collaborations WHERE case_id=$1 AND user_id=$2 AND revoked_at IS NULL)`, *caseID, user.ID).Scan(&allowed); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		if !allowed {
+			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "proposal not found")
+			return
+		}
+	}
+	if input.Version != version {
+		writeError(w, r, http.StatusConflict, "PROPOSAL_VERSION_CONFLICT", "proposal version changed")
+		return
+	}
+	var data map[string]any
+	if err := json.Unmarshal(payload, &data); err != nil {
+		writeError(w, r, http.StatusInternalServerError, "PROPOSAL_INVALID", "proposal payload is invalid")
+		return
+	}
 	var resultType string
 	var resultID uuid.UUID
 	if action == "create_event" {
@@ -149,9 +160,13 @@ func (a *API) confirmWriteProposal(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	_, err = tx.Exec(r.Context(), `UPDATE ai_write_proposals SET status='confirmed',confirmed_by=$1,confirmed_at=now(),result_resource_type=$2,result_resource_id=$3,updated_at=now() WHERE id=$4 AND status='pending'`, user.ID, resultType, resultID, proposalID)
+	result, err := tx.Exec(r.Context(), `UPDATE ai_write_proposals SET status='confirmed',confirmed_by=$1,confirmed_at=now(),result_resource_type=$2,result_resource_id=$3,updated_at=now() WHERE id=$4 AND status='pending'`, user.ID, resultType, resultID, proposalID)
 	if err != nil {
 		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() != 1 {
+		writeError(w, r, http.StatusConflict, "PROPOSAL_NOT_PENDING", "proposal is not pending")
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {

@@ -98,7 +98,35 @@ func (a *API) updateUserStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be active or disabled")
 		return
 	}
-	result, err := a.DB.Exec(r.Context(), `UPDATE users SET status=$1,updated_at=now() WHERE id=$2`, input.Status, targetID)
+	tx, err := a.DB.Begin(r.Context())
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock(hashtextextended('juriona.active-admins', 0))`); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	var role, currentStatus string
+	if err := tx.QueryRow(r.Context(), `SELECT role,status FROM users WHERE id=$1 FOR UPDATE`, targetID).Scan(&role, &currentStatus); err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "user not found")
+		return
+	}
+	if input.Status == "disabled" {
+		if role == "admin" && currentStatus == "active" {
+			var activeAdmins int
+			if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM users WHERE role='admin' AND status='active'`).Scan(&activeAdmins); err != nil {
+				writeServerError(w, r, err)
+				return
+			}
+			if activeAdmins <= 1 {
+				writeError(w, r, http.StatusConflict, "LAST_ADMIN", "the last active administrator cannot be disabled")
+				return
+			}
+		}
+	}
+	result, err := tx.Exec(r.Context(), `UPDATE users SET status=$1,updated_at=now() WHERE id=$2`, input.Status, targetID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -107,8 +135,15 @@ func (a *API) updateUserStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "user not found")
 		return
 	}
-	if input.Status == "disabled" {
-		_, _ = a.DB.Exec(r.Context(), `UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1`, targetID)
+	if input.Status == "disabled" && currentStatus != "disabled" {
+		if _, err := tx.Exec(r.Context(), `UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1`, targetID); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeServerError(w, r, err)
+		return
 	}
 	a.audit(r.Context(), &actor.ID, "update_status", "user", &targetID, map[string]any{"status": input.Status})
 	writeJSON(w, http.StatusOK, map[string]any{"id": targetID, "status": input.Status})

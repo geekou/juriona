@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 func (a *API) listDocuments(w http.ResponseWriter, r *http.Request) {
@@ -249,13 +250,12 @@ func (a *API) uploadDocumentVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := currentUser(r.Context())
 	var ownerID uuid.UUID
-	var visibility string
-	if err := a.DB.QueryRow(r.Context(), `SELECT owner_id,visibility FROM documents WHERE id=$1 AND deleted_at IS NULL`, documentID).Scan(&ownerID, &visibility); err != nil {
+	if err := a.DB.QueryRow(r.Context(), `SELECT owner_id FROM documents WHERE id=$1 AND deleted_at IS NULL`, documentID).Scan(&ownerID); err != nil {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
 		return
 	}
-	if ownerID != user.ID && visibility != "shared" {
-		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+	if ownerID != user.ID {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "only the document owner can upload a new version")
 		return
 	}
 	if err := r.ParseMultipartForm(a.Config.MaxUploadBytes); err != nil {
@@ -303,6 +303,17 @@ func (a *API) uploadDocumentVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	var lockedDocumentID uuid.UUID
+	if err := tx.QueryRow(r.Context(), `SELECT id FROM documents WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, documentID).Scan(&lockedDocumentID); err != nil {
+		if err == pgx.ErrNoRows {
+			_ = os.Remove(storagePath)
+			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+			return
+		}
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
 	var versionID uuid.UUID
 	err = tx.QueryRow(r.Context(), `INSERT INTO document_versions(document_id,version_number,storage_key,original_filename,content_type,byte_size,sha256,uploaded_by,scan_status) SELECT $1,COALESCE(MAX(version_number),0)+1,$2,$3,$4,$5,$6,$7,'pending' FROM document_versions WHERE document_id=$1 RETURNING id`, documentID, filepath.ToSlash(filepath.Join(contentID.String()[:2], contentID.String())), safeFilename(header.Filename), header.Header.Get("Content-Type"), written, hex.EncodeToString(hash.Sum(nil)), user.ID).Scan(&versionID)
 	if err != nil {

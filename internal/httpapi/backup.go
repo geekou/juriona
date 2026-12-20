@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,6 +115,15 @@ func (a *API) createRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	var backupStatus string
+	if err = tx.QueryRow(r.Context(), `SELECT status FROM backup_runs WHERE id=$1 FOR SHARE`, input.BackupID).Scan(&backupStatus); err != nil {
+		writeError(w, r, http.StatusNotFound, "BACKUP_NOT_FOUND", "backup not found")
+		return
+	}
+	if backupStatus != "succeeded" {
+		writeError(w, r, http.StatusConflict, "BACKUP_NOT_READY", "only a succeeded backup can be restored")
+		return
+	}
 	if err = tx.QueryRow(r.Context(), `INSERT INTO restore_runs(initiated_by,backup_run_id,status) VALUES($1,$2,'queued') RETURNING id`, user.ID, input.BackupID).Scan(&id); err != nil {
 		writeServerError(w, r, err)
 		return
@@ -233,7 +243,43 @@ func (a *API) runBackupJob(ctx context.Context, payload []byte) error {
 	}
 	plainDump := filepath.Join(dir, "database.dump.plain")
 	dbDump := filepath.Join(dir, "database.dump.enc")
-	cmd := exec.CommandContext(ctx, "pg_dump", "--format=custom", "--file", plainDump, a.Config.DatabaseURL)
+	cmdArgs := []string{"--format=custom", "--file", plainDump}
+	cmdEnv := os.Environ()
+	databaseURL, parseErr := url.Parse(a.Config.DatabaseURL)
+	if parseErr != nil || databaseURL.User == nil {
+		return fmt.Errorf("invalid database URL")
+	}
+	var pgPassFile string
+	if password, ok := databaseURL.User.Password(); ok {
+		passFile, passErr := os.CreateTemp(dir, ".pgpass-")
+		if passErr != nil {
+			return passErr
+		}
+		pgPassFile = passFile.Name()
+		defer os.Remove(pgPassFile)
+		if err := passFile.Chmod(0600); err != nil {
+			passFile.Close()
+			return err
+		}
+		databaseName := strings.TrimPrefix(databaseURL.Path, "/")
+		port := databaseURL.Port()
+		if port == "" {
+			port = "5432"
+		}
+		line := strings.Join([]string{"*", port, pgPassEscape(databaseName), pgPassEscape(databaseURL.User.Username()), pgPassEscape(password)}, ":") + "\n"
+		if _, err := passFile.WriteString(line); err != nil {
+			passFile.Close()
+			return err
+		}
+		if err := passFile.Close(); err != nil {
+			return err
+		}
+		cmdEnv = append(cmdEnv, "PGPASSFILE="+pgPassFile)
+		databaseURL.User = url.User(databaseURL.User.Username())
+	}
+	cmdArgs = append(cmdArgs, databaseURL.String())
+	cmd := exec.CommandContext(ctx, "pg_dump", cmdArgs...)
+	cmd.Env = cmdEnv
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("pg_dump: %w: %s", err, strings.TrimSpace(string(output)))
 	}
@@ -266,6 +312,12 @@ func (a *API) runBackupJob(ctx context.Context, payload []byte) error {
 	}
 	_, err = a.DB.Exec(ctx, `UPDATE backup_runs SET status='succeeded',database_dump_path=$1,attachment_archive_path=$2,manifest_path=$3,sha256=$4,encrypted_data_key=$5,encryption_key_version=$6,completed_at=now() WHERE id=$7`, dbDump, archive, manifestPath, hash, sealedKey, keyVersion, input.BackupID)
 	return err
+}
+
+func pgPassEscape(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, ":", `\:`)
+	return strings.ReplaceAll(value, "\n", `\n`)
 }
 
 func (a *API) runRestoreJob(ctx context.Context, payload []byte) error {
@@ -344,6 +396,9 @@ func tarGzDir(root, dest string) error {
 		if info.IsDir() {
 			return nil
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symbolic links are not allowed in backup attachments: %s", path)
+		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
@@ -351,6 +406,9 @@ func tarGzDir(root, dest string) error {
 		header, err := tar.FileInfoHeader(info, "")
 		if err != nil {
 			return err
+		}
+		if header.Typeflag == tar.TypeSymlink || header.Typeflag == tar.TypeLink {
+			return fmt.Errorf("archive links are not allowed")
 		}
 		header.Name = filepath.ToSlash(rel)
 		if err := tw.WriteHeader(header); err != nil {
@@ -385,7 +443,11 @@ func validateTarGz(path string) error {
 		if err != nil {
 			return err
 		}
-		if filepath.IsAbs(header.Name) || strings.Contains(filepath.ToSlash(header.Name), "../") {
+		if header.Typeflag == tar.TypeSymlink || header.Typeflag == tar.TypeLink {
+			return fmt.Errorf("archive links are not allowed")
+		}
+		cleanName := filepath.Clean(filepath.FromSlash(header.Name))
+		if filepath.IsAbs(header.Name) || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("unsafe archive path")
 		}
 	}

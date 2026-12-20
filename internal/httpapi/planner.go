@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -63,6 +64,14 @@ func (a *API) createEvent(w http.ResponseWriter, r *http.Request) {
 	if input.Status == "" {
 		input.Status = "pending"
 	}
+	if !validPlannerVisibility(input.Visibility) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or collaborative")
+		return
+	}
+	if !validPlannerStatus(input.Status) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
+		return
+	}
 	if input.CaseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *input.CaseID) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
@@ -77,8 +86,13 @@ func (a *API) createEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
 	}
+	dueDate, err := parseDate(input.DueDate)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", err.Error())
+		return
+	}
 	var id uuid.UUID
-	err = a.DB.QueryRow(r.Context(), `INSERT INTO calendar_events(owner_id,case_id,title,description,starts_at,ends_at,due_date,visibility,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, user.ID, input.CaseID, input.Title, input.Description, startsAt, endsAt, nullableDate(input.DueDate), input.Visibility, input.Status).Scan(&id)
+	err = a.DB.QueryRow(r.Context(), `INSERT INTO calendar_events(owner_id,case_id,title,description,starts_at,ends_at,due_date,visibility,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, user.ID, input.CaseID, input.Title, input.Description, startsAt, endsAt, dueDate, input.Visibility, input.Status).Scan(&id)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -112,6 +126,14 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if input.Visibility != "" && !validPlannerVisibility(input.Visibility) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or collaborative")
+		return
+	}
+	if input.Status != "" && !validPlannerStatus(input.Status) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
+		return
+	}
 	startsAt, err := parseTime(input.StartsAt)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
@@ -122,11 +144,16 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
 	}
+	dueDate, err := parseDate(input.DueDate)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", err.Error())
+		return
+	}
 	var result pgconn.CommandTag
 	if resourceOwner == user.ID {
-		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),ends_at=COALESCE($4,ends_at),due_date=COALESCE($5,due_date),visibility=COALESCE(NULLIF($6,''),visibility),status=COALESCE(NULLIF($7,''),status),updated_at=now() WHERE id=$8 AND owner_id=$9`, input.Title, nullableString(input.Description), startsAt, endsAt, nullableDate(input.DueDate), input.Visibility, input.Status, eventID, user.ID)
+		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),ends_at=COALESCE($4,ends_at),due_date=COALESCE($5,due_date),visibility=COALESCE(NULLIF($6,''),visibility),status=COALESCE(NULLIF($7,''),status),updated_at=now() WHERE id=$8 AND owner_id=$9`, input.Title, nullableString(input.Description), startsAt, endsAt, dueDate, input.Visibility, input.Status, eventID, user.ID)
 	} else {
-		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),ends_at=COALESCE($4,ends_at),due_date=COALESCE($5,due_date),status=COALESCE(NULLIF($6,''),status),updated_at=now() WHERE id=$7`, input.Title, nullableString(input.Description), startsAt, endsAt, nullableDate(input.DueDate), input.Status, eventID)
+		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),ends_at=COALESCE($4,ends_at),due_date=COALESCE($5,due_date),status=COALESCE(NULLIF($6,''),status),updated_at=now() WHERE id=$7`, input.Title, nullableString(input.Description), startsAt, endsAt, dueDate, input.Status, eventID)
 	}
 	if err != nil {
 		writeServerError(w, r, err)
@@ -177,6 +204,14 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 	if input.Status == "" {
 		input.Status = "pending"
 	}
+	if !validPlannerVisibility(input.Visibility) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or collaborative")
+		return
+	}
+	if !validPlannerStatus(input.Status) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
+		return
+	}
 	if input.CaseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *input.CaseID) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
@@ -221,6 +256,14 @@ func (a *API) updateTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if input.Visibility != "" && !validPlannerVisibility(input.Visibility) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or collaborative")
+		return
+	}
+	if input.Status != "" && !validPlannerStatus(input.Status) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
+		return
+	}
 	dueAt, err := parseTime(input.DueAt)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
@@ -244,15 +287,23 @@ func (a *API) updateTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id": taskID})
 }
 
-func nullableDate(value string) any {
-	if value == "" {
-		return nil
+func parseDate(value string) (*time.Time, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
 	}
 	parsed, err := time.Parse("2006-01-02", value)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("invalid YYYY-MM-DD date")
 	}
-	return parsed
+	return &parsed, nil
+}
+
+func validPlannerVisibility(value string) bool {
+	return value == "private" || value == "collaborative"
+}
+
+func validPlannerStatus(value string) bool {
+	return value == "pending" || value == "completed" || value == "cancelled"
 }
 
 func (a *API) caseAccessForOwnerOrCollaborator(r *http.Request, userID, caseID uuid.UUID) bool {

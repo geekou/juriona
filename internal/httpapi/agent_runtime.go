@@ -313,7 +313,19 @@ func persistRuntimeEvent(ctx context.Context, db *pgxpool.Pool, runID uuid.UUID,
 		return
 	}
 	data, _ := json.Marshal(evt)
-	*sequence = *sequence + 1
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, runID.String()); err != nil {
+		return
+	}
+	var nextSequence int
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(sequence), 0)+1 FROM ai_run_events WHERE run_id=$1`, runID).Scan(&nextSequence); err != nil {
+		return
+	}
+	*sequence = nextSequence
 	eventType := "agent.event"
 	if evt.Response.IsPartial {
 		if len(evt.Response.Choices) > 0 && evt.Response.Choices[0].Delta.ReasoningContent != "" {
@@ -328,7 +340,10 @@ func persistRuntimeEvent(ctx context.Context, db *pgxpool.Pool, runID uuid.UUID,
 	} else if evt.IsError() {
 		eventType = "run.failed"
 	}
-	_, _ = db.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, runID, *sequence, eventType, data)
+	if _, err := tx.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,$2,$3,$4)`, runID, *sequence, eventType, data); err != nil {
+		return
+	}
+	_ = tx.Commit(ctx)
 }
 
 type runtimeSessionService struct {

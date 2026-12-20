@@ -243,16 +243,24 @@ func (a *API) createAIRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var runID uuid.UUID
-	err = a.DB.QueryRow(r.Context(), `INSERT INTO ai_runs(session_id,user_id,case_id,status,provider,model,access_snapshot,external_scope) VALUES($1,$2,$3,'queued','deepseek',$4,$5,$6) RETURNING id`, sessionID, user.ID, caseID, a.Config.DeepSeekModel, mustJSON(map[string]any{"caseId": caseID, "userId": user.ID, "documents": snapshot}), input.ExternalScope).Scan(&runID)
+	tx, err := a.DB.Begin(r.Context())
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	if _, err := a.DB.Exec(r.Context(), `INSERT INTO ai_messages(run_id,session_id,role,content) VALUES($1,$2,'user',$3)`, runID, sessionID, input.Message); err != nil {
+	defer tx.Rollback(r.Context())
+	err = tx.QueryRow(r.Context(), `INSERT INTO ai_runs(session_id,user_id,case_id,status,provider,model,access_snapshot,external_scope) VALUES($1,$2,$3,'queued','deepseek',$4,$5,$6) RETURNING id`, sessionID, user.ID, caseID, a.Config.DeepSeekModel, mustJSON(map[string]any{"caseId": caseID, "userId": user.ID, "documents": snapshot}), input.ExternalScope).Scan(&runID)
+	if err == nil {
+		_, err = tx.Exec(r.Context(), `INSERT INTO ai_messages(run_id,session_id,role,content) VALUES($1,$2,'user',$3)`, runID, sessionID, input.Message)
+	}
+	if err == nil {
+		_, err = tx.Exec(r.Context(), `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,1,'run.started',$2)`, runID, mustJSON(map[string]any{"runId": runID}))
+	}
+	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	if _, err := a.DB.Exec(r.Context(), `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,1,'run.started',$2)`, runID, mustJSON(map[string]any{"runId": runID})); err != nil {
+	if err := tx.Commit(r.Context()); err != nil {
 		writeServerError(w, r, err)
 		return
 	}
@@ -448,7 +456,7 @@ func (a *API) runDeepSeek(ctx context.Context, runID, sessionID uuid.UUID, user 
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+apiKey)
-	response, err := http.DefaultClient.Do(httpRequest)
+	response, err := (&http.Client{Timeout: 15 * time.Minute}).Do(httpRequest)
 	if err != nil {
 		a.finishAIRun(ctx, runID, "AI_REQUEST_ERROR", err.Error())
 		return
@@ -592,6 +600,9 @@ func (a *API) caseAccessForOwnerOrCollaboratorRequest(ctx context.Context, userI
 }
 
 func (a *API) runAgentRuntime(ctx context.Context, runID, sessionID uuid.UUID, user User, caseID *uuid.UUID, input aiRunInput, files []runtimeFile) {
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
 	if caseID != nil {
 		allowed, err := a.canAccessCase(ctx, user.ID, *caseID)
 		if err != nil || !allowed {
@@ -609,6 +620,7 @@ func (a *API) runAgentRuntime(ctx context.Context, runID, sessionID uuid.UUID, u
 	var content, reasoning strings.Builder
 	runFailed := false
 	sawPartialContent := false
+	sawCompletionEvent := false
 	for evt := range stream {
 		if caseID != nil {
 			allowed, accessErr := a.canAccessCase(ctx, user.ID, *caseID)
@@ -618,6 +630,9 @@ func (a *API) runAgentRuntime(ctx context.Context, runID, sessionID uuid.UUID, u
 			}
 		}
 		persistRuntimeEvent(ctx, a.DB, runID, &sequence, evt)
+		if evt != nil && evt.IsRunnerCompletion() {
+			sawCompletionEvent = true
+		}
 		if evt != nil && evt.IsError() && evt.Response != nil && evt.Response.Error != nil {
 			runFailed = true
 			a.finishAIRun(ctx, runID, "AI_RUNTIME_ERROR", evt.Response.Error.Message)
@@ -645,22 +660,96 @@ func (a *API) runAgentRuntime(ctx context.Context, runID, sessionID uuid.UUID, u
 			reasoning.WriteString(reasoningDelta)
 		}
 	}
+	if ctx.Err() != nil {
+		a.finishAIRun(context.Background(), runID, "AI_TIMEOUT", "AI run exceeded the execution time limit")
+		return
+	}
+	tx, txErr := a.DB.Begin(ctx)
+	if txErr != nil {
+		a.finishAIRun(context.Background(), runID, "AI_PERSISTENCE_ERROR", "failed to finalize AI run")
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, txErr = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, runID.String()); txErr != nil {
+		_ = tx.Rollback(ctx)
+		a.finishAIRun(context.Background(), runID, "AI_PERSISTENCE_ERROR", "failed to finalize AI run")
+		return
+	}
 	var currentStatus string
-	_ = a.DB.QueryRow(ctx, `SELECT status FROM ai_runs WHERE id=$1`, runID).Scan(&currentStatus)
+	if txErr = tx.QueryRow(ctx, `SELECT status FROM ai_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&currentStatus); txErr != nil {
+		return
+	}
 	if content.Len() > 0 || reasoning.Len() > 0 {
-		_, _ = a.DB.Exec(ctx, `INSERT INTO ai_messages(run_id,session_id,role,content,reasoning_content) VALUES($1,$2,'assistant',$3,$4)`, runID, sessionID, content.String(), reasoning.String())
+		_, txErr = tx.Exec(ctx, `INSERT INTO ai_messages(run_id,session_id,role,content,reasoning_content) VALUES($1,$2,'assistant',$3,$4)`, runID, sessionID, content.String(), reasoning.String())
 	}
-	if currentStatus != "failed" && !runFailed {
-		_, _ = a.DB.Exec(ctx, `UPDATE ai_runs SET status='completed',completed_at=now() WHERE id=$1 AND status NOT IN ('failed','completed')`, runID)
+	if txErr == nil && currentStatus != "failed" && !runFailed {
+		if !sawCompletionEvent {
+			var sequence int
+			txErr = tx.QueryRow(ctx, `SELECT coalesce(max(sequence), 0)+1 FROM ai_run_events WHERE run_id=$1`, runID).Scan(&sequence)
+			if txErr == nil {
+				_, txErr = tx.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,$2,'run.completed',$3)`, runID, sequence, mustJSON(map[string]any{"content": content.String()}))
+			}
+		}
+		if txErr == nil {
+			_, txErr = tx.Exec(ctx, `UPDATE ai_runs SET status='completed',completed_at=now() WHERE id=$1 AND status NOT IN ('failed','completed')`, runID)
+		}
 	}
+	if txErr != nil {
+		_ = tx.Rollback(ctx)
+		a.finishAIRun(context.Background(), runID, "AI_PERSISTENCE_ERROR", "failed to finalize AI run")
+		return
+	}
+	_ = tx.Commit(ctx)
 }
 
 func (a *API) addAIEvent(ctx context.Context, runID uuid.UUID, sequence int, eventType string, data any) {
-	_, _ = a.DB.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, runID, sequence, eventType, mustJSON(data))
+	tx, err := a.DB.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, runID.String()); err != nil {
+		return
+	}
+	var nextSequence int
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(sequence), 0)+1 FROM ai_run_events WHERE run_id=$1`, runID).Scan(&nextSequence); err != nil {
+		return
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,$2,$3,$4)`, runID, nextSequence, eventType, mustJSON(data)); err != nil {
+		return
+	}
+	_ = tx.Commit(ctx)
 }
 func (a *API) finishAIRun(ctx context.Context, runID uuid.UUID, code, message string) {
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+	}
+	tx, err := a.DB.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, runID.String()); err != nil {
+		return
+	}
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM ai_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&status); err != nil {
+		return
+	}
+	if status == "completed" || status == "failed" {
+		return
+	}
 	var sequence int
-	_ = a.DB.QueryRow(ctx, `SELECT coalesce(max(sequence),1)+1 FROM ai_run_events WHERE run_id=$1`, runID).Scan(&sequence)
-	a.addAIEvent(ctx, runID, sequence, "run.failed", map[string]any{"code": code, "message": message})
-	_, _ = a.DB.Exec(ctx, `UPDATE ai_runs SET status='failed',completed_at=now(),error_code=$1,error_message=$2 WHERE id=$3 AND status NOT IN ('completed','failed')`, code, message, runID)
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(sequence), 0)+1 FROM ai_run_events WHERE run_id=$1`, runID).Scan(&sequence); err != nil {
+		return
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,$2,'run.failed',$3)`, runID, sequence, mustJSON(map[string]any{"code": code, "message": message})); err != nil {
+		return
+	}
+	if _, err := tx.Exec(ctx, `UPDATE ai_runs SET status='failed',completed_at=now(),error_code=$1,error_message=$2 WHERE id=$3`, code, message, runID); err != nil {
+		return
+	}
+	_ = tx.Commit(ctx)
 }

@@ -57,8 +57,21 @@ func (a *API) createMatter(w http.ResponseWriter, r *http.Request) {
 	if input.Status == "" {
 		input.Status = "pending"
 	}
+	if input.MatterType != "litigation" && input.MatterType != "consultation" && input.MatterType != "preservation" && input.MatterType != "filing" && input.MatterType != "other" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_MATTER_TYPE", "matterType is invalid")
+		return
+	}
+	if input.Status != "pending" && input.Status != "completed" && input.Status != "cancelled" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
+		return
+	}
+	dueDate, err := parseDate(input.DueDate)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", err.Error())
+		return
+	}
 	var id uuid.UUID
-	err = a.DB.QueryRow(r.Context(), `INSERT INTO case_matters(case_id,matter_type,status,title,owner_id,due_date) VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, caseID, input.MatterType, input.Status, input.Title, user.ID, nullableDate(input.DueDate)).Scan(&id)
+	err = a.DB.QueryRow(r.Context(), `INSERT INTO case_matters(case_id,matter_type,status,title,owner_id,due_date) VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, caseID, input.MatterType, input.Status, input.Title, user.ID, dueDate).Scan(&id)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -83,7 +96,20 @@ func (a *API) updateMatter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid matter body")
 		return
 	}
-	result, err := a.DB.Exec(r.Context(), `UPDATE case_matters SET matter_type=COALESCE(NULLIF($1,''),matter_type),status=COALESCE(NULLIF($2,''),status),title=COALESCE(NULLIF($3,''),title),due_date=COALESCE($4,due_date),updated_at=now() WHERE id=$5 AND case_id=$6`, input.MatterType, input.Status, input.Title, nullableDate(input.DueDate), matterID, caseID)
+	if input.MatterType != "" && input.MatterType != "litigation" && input.MatterType != "consultation" && input.MatterType != "preservation" && input.MatterType != "filing" && input.MatterType != "other" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_MATTER_TYPE", "matterType is invalid")
+		return
+	}
+	if input.Status != "" && input.Status != "pending" && input.Status != "completed" && input.Status != "cancelled" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
+		return
+	}
+	dueDate, err := parseDate(input.DueDate)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", err.Error())
+		return
+	}
+	result, err := a.DB.Exec(r.Context(), `UPDATE case_matters SET matter_type=COALESCE(NULLIF($1,''),matter_type),status=COALESCE(NULLIF($2,''),status),title=COALESCE(NULLIF($3,''),title),due_date=COALESCE($4,due_date),updated_at=now() WHERE id=$5 AND case_id=$6`, input.MatterType, input.Status, input.Title, dueDate, matterID, caseID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
