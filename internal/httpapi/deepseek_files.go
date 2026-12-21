@@ -87,7 +87,7 @@ func (a *API) uploadDeepSeekFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusServiceUnavailable, "AI_NOT_CONFIGURED", "DeepSeek credential is not configured")
 		return
 	}
-	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	path, err := safeExistingStoragePath(a.Config.FileStorageDir, storageKey)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "FILE_NOT_FOUND", "document content is not available")
 		return
@@ -374,7 +374,7 @@ func (a *API) runDocumentOCRJob(ctx context.Context, payload []byte) error {
 		_, _ = a.DB.Exec(ctx, `UPDATE document_ai_jobs SET status='failed',error_message=$1,completed_at=now() WHERE id=$2`, message, input.JobID)
 		return fmt.Errorf("%s", message)
 	}
-	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	path, err := safeExistingStoragePath(a.Config.FileStorageDir, storageKey)
 	if err != nil {
 		return fmt.Errorf("unsafe document storage path")
 	}

@@ -306,7 +306,7 @@ func (a *API) draftAttachments(r *http.Request, draftID, userID uuid.UUID) ([]ma
 		if scanStatus != "passed" {
 			return nil, fmt.Errorf("document scan has not passed")
 		}
-		path, err := safeStoragePath(a.Config.FileStorageDir, key)
+		path, err := safeExistingStoragePath(a.Config.FileStorageDir, key)
 		if err != nil {
 			return nil, err
 		}

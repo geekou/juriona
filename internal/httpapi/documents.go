@@ -371,7 +371,7 @@ func (a *API) downloadDocument(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "document download is not allowed")
 		return
 	}
-	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	path, err := safeExistingStoragePath(a.Config.FileStorageDir, storageKey)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "FILE_NOT_FOUND", "document content is not available")
 		return

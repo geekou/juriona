@@ -65,7 +65,7 @@
 | 客户 | `GET/POST /clients`、`GET/PATCH /clients/{clientID}` |
 | 规划 | `GET/POST /calendar-events`、`PATCH /calendar-events/{eventID}`；`GET/POST /tasks`、`PATCH /tasks/{taskID}` |
 | 文档 | `GET/POST /cases/{caseID}/documents`、`GET/PATCH /documents/{documentID}`、`POST /documents/{documentID}/versions`、`GET /documents/{documentID}/content` |
-| AI | `GET/POST /ai/sessions`、`POST /ai/sessions/{sessionID}/runs`、`GET /ai/runs/{runID}`、`GET /ai/runs/{runID}/events`、`POST /ai/runs/{runID}/cancel` |
+| AI | `GET/POST /ai/sessions`、`POST /ai/sessions/{sessionID}/runs`、`GET /ai/runs/{runID}`、`GET /ai/runs/{runID}/events`、`POST /ai/runs/{runID}/cancel`；支持 `coordinator`、`chain`、`parallel`、`cycle`、`team`、`swarm`、`graph`、`workflow`、`a2a`、`codex`、`claude_code` |
 | AI 配置 | `GET/PUT /me/ai-profile`、`GET/POST/DELETE /me/ai-memories`、`GET/PUT/DELETE /me/mcp-configs`、`GET/PUT/DELETE /me/skill-configs` |
 | AI 文档 | `POST /ai/documents/{documentID}/external-file`、`POST /ai/documents/{documentID}/ocr`、`GET /ai/document-jobs/{jobID}`、`GET/DELETE /ai/external-files` |
 | 法规 | `GET /laws`、`GET /laws/{lawID}`、`GET/POST /cases/{caseID}/law-links`、`GET /news`、`GET /templates`、`GET /templates/{templateID}` |
@@ -73,7 +73,7 @@
 | 账单 | `GET/POST /bills`、`GET/PATCH /bills/{billID}`、`GET/POST/PATCH/DELETE /bills/{billID}/items`、`GET/POST/DELETE /bills/{billID}/payments` |
 | 计算器 | `POST /calculators/{kind}/calculate`，kind 为 `litigation_fee`、`preservation_fee` 或 `delay_interest` |
 | 邮件 | `GET/PUT/DELETE /me/mail-profile`、`GET /mail/messages`、`GET /mail/messages/{sequence}`、`POST /mail/messages/send` |
-| 邮件草稿 | `GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send` |
+| 邮件草稿 | `GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent` |
 | 作业 | `GET/POST /exports`、`GET /exports/{exportID}`、`GET /exports/{exportID}/content`、`GET/POST/PATCH /transcriptions`、`GET /jobs/{jobID}` |
 | AI 提案 | `GET/POST /ai/write-proposals`、`POST /ai/write-proposals/{proposalID}/confirm` |
 | 管理员 | `/admin/invitations`、`/admin/users`、`/admin/audit-events`、`/admin/backups`、`/admin/restores`、`/admin/security/key` |
@@ -106,10 +106,11 @@
 - `GET /ai/external-files` 列出当前账号的 DeepSeek 文件；`DELETE /ai/external-files/{fileID}` 立即撤销远端文件并标记本地记录删除。文件默认 30 天后清理。
 - `externalScope: approved_documents` 只有在 `documentsConfirmed: true`、案件授权仍有效、文档扫描通过且已存在外发文件记录时才可使用。撤销案件协作后，新的 AI 请求和运行中的事件流都会停止访问案件材料。
 - `POST /transcriptions` 是 DeepSeek ASR 任务，使用 `multipart/form-data` 的 `file` 和 `confirmed=true` 字段；仅接受 WAV/Ogg Opus，最大 8 MiB。使用 `GET /transcriptions/{transcriptionID}` 查询 `queued`、`running`、`completed` 或 `failed`。
+- `POST /transcriptions/{transcriptionID}/save` 可保存到案件办理事项、日程或两者；同时传 `caseId` 和 `eventId` 时，二者必须属于同一案件。
 
 ### 邮件草稿与异步任务
 
-- 邮件草稿：`GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`。真正发信必须传 `confirmed: true`。
+- 邮件草稿：`GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent`。真正发信必须传 `confirmed: true`。草稿状态可能为 `draft`、`sending`、`sent` 或 `sent_unknown`；`sent_unknown` 不应自动重发。
 - 导出：`POST /exports` 返回 `202`，使用 `GET /exports/{exportID}` 轮询并从 `/exports/{exportID}/content` 下载；下载响应不缓存。
 - 管理员备份恢复：`POST /api/v1/admin/backups` 和 `POST /api/v1/admin/restores` 返回异步任务。备份产物使用 AES-256-GCM 分块加密；恢复仅做隔离可读性、归档路径和校验验证，不切换当前数据库。
 - 管理员备份和恢复接口在客户端只显示给 `role=admin` 的账号；普通律师不要尝试调用这些路径。

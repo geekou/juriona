@@ -257,7 +257,7 @@ func (a *API) cleanupRetainedAudio(ctx context.Context) error {
 		if err := rows.Scan(&id, &storageKey); err != nil {
 			return err
 		}
-		path, pathErr := safeStoragePath(a.Config.FileStorageDir, storageKey)
+		path, pathErr := safeExistingStoragePath(a.Config.FileStorageDir, storageKey)
 		if pathErr != nil {
 			continue
 		}
@@ -874,7 +874,7 @@ func (a *API) runTranscriptionJob(ctx context.Context, payload []byte) error {
 			return fmt.Errorf("%s", message)
 		}
 	}
-	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	path, err := safeExistingStoragePath(a.Config.FileStorageDir, storageKey)
 	if err != nil {
 		_, _ = a.DB.Exec(ctx, `UPDATE transcriptions SET status='failed',error_message=$1,updated_at=now() WHERE id=$2`, err.Error(), input.TranscriptionID)
 		return err
@@ -916,7 +916,7 @@ func (a *API) runFileScanJob(ctx context.Context, payload []byte) error {
 	if err := a.DB.QueryRow(ctx, `SELECT storage_key,byte_size,sha256,original_filename,content_type FROM document_versions WHERE id=$1`, input.VersionID).Scan(&storageKey, &expectedSize, &expectedHash, &originalFilename, &contentType); err != nil {
 		return err
 	}
-	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	path, err := safeExistingStoragePath(a.Config.FileStorageDir, storageKey)
 	if err != nil {
 		_, _ = a.DB.Exec(ctx, `UPDATE file_scans SET status='failed',result=$1,completed_at=now() WHERE document_version_id=$2`, err.Error(), input.VersionID)
 		_, _ = a.DB.Exec(ctx, `UPDATE document_versions SET scan_status='failed' WHERE id=$1`, input.VersionID)

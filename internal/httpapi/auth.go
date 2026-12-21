@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -8,6 +9,8 @@ import (
 	"juriona/internal/security"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type loginRequest struct {
@@ -40,8 +43,12 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 	var passwordHash string
 	err := a.DB.QueryRow(r.Context(), `SELECT id, email, display_name, role, status, password_hash FROM users WHERE lower(email) = lower($1)`, strings.TrimSpace(request.Email)).Scan(
 		&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &passwordHash)
-	if err != nil || user.Status != "active" || !security.VerifyPassword(request.Password, passwordHash) {
+	if err == pgx.ErrNoRows || user.Status != "active" || !security.VerifyPassword(request.Password, passwordHash) {
 		writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "email or password is incorrect")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
 		return
 	}
 	response, err := a.createSession(r, user)
@@ -54,6 +61,14 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) createSession(r *http.Request, user User) (tokenResponse, error) {
+	return createSessionWithExecutor(r.Context(), a.DB, user, a.Config.AccessTokenTTL, a.Config.RefreshTokenTTL)
+}
+
+type sessionExecutor interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func createSessionWithExecutor(ctx context.Context, executor sessionExecutor, user User, accessTTL, refreshTTL time.Duration) (tokenResponse, error) {
 	accessToken, err := newToken()
 	if err != nil {
 		return tokenResponse{}, err
@@ -63,9 +78,9 @@ func (a *API) createSession(r *http.Request, user User) (tokenResponse, error) {
 		return tokenResponse{}, err
 	}
 	now := time.Now().UTC()
-	accessExpiresAt := now.Add(a.Config.AccessTokenTTL)
-	refreshExpiresAt := now.Add(a.Config.RefreshTokenTTL)
-	_, err = a.DB.Exec(r.Context(), `
+	accessExpiresAt := now.Add(accessTTL)
+	refreshExpiresAt := now.Add(refreshTTL)
+	_, err = executor.Exec(ctx, `
 		INSERT INTO auth_sessions(user_id, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at)
 		VALUES($1, $2, $3, $4, $5)`, user.ID, tokenHash(accessToken), tokenHash(refreshToken), accessExpiresAt, refreshExpiresAt)
 	if err != nil {
@@ -177,12 +192,12 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	if err := tx.Commit(r.Context()); err != nil {
+	response, err := createSessionWithExecutor(r.Context(), tx, user, a.Config.AccessTokenTTL, a.Config.RefreshTokenTTL)
+	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	response, err := a.createSession(r, user)
-	if err != nil {
+	if err := tx.Commit(r.Context()); err != nil {
 		writeServerError(w, r, err)
 		return
 	}
