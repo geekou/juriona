@@ -26,7 +26,10 @@ import (
 // ownership is claimed with FOR UPDATE SKIP LOCKED, so a second API instance
 // can safely run the same loop later.
 func (a *API) StartWorkers(ctx context.Context) {
-	a.workerOnce.Do(func() { go a.workerLoop(ctx) })
+	a.workerOnce.Do(func() {
+		a.workerSlots = make(chan struct{}, 4)
+		go a.workerLoop(ctx)
+	})
 }
 
 func (a *API) workerLoop(ctx context.Context) {
@@ -54,8 +57,18 @@ func (a *API) workerLoop(ctx context.Context) {
 }
 
 func (a *API) claimOneJob(ctx context.Context) error {
+	if a.workerSlots != nil {
+		select {
+		case a.workerSlots <- struct{}{}:
+		default:
+			return nil
+		}
+	}
 	tx, err := a.DB.Begin(ctx)
 	if err != nil {
+		if a.workerSlots != nil {
+			<-a.workerSlots
+		}
 		return err
 	}
 	defer tx.Rollback(ctx)
@@ -65,15 +78,24 @@ func (a *API) claimOneJob(ctx context.Context) error {
 	var leaseToken = uuid.New()
 	err = tx.QueryRow(ctx, `SELECT id,kind,payload FROM jobs WHERE (status='queued' AND available_at<=now()) OR (status='running' AND locked_at<now()-interval '30 minutes') ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id, &kind, &payload)
 	if err != nil {
+		if a.workerSlots != nil {
+			<-a.workerSlots
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE jobs SET status='running',locked_at=now(),lease_token=$2,attempts=attempts+1,error_message=NULL WHERE id=$1`, id, leaseToken); err != nil {
+		if a.workerSlots != nil {
+			<-a.workerSlots
+		}
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
+		if a.workerSlots != nil {
+			<-a.workerSlots
+		}
 		return err
 	}
 	go a.runJob(ctx, id, leaseToken, kind, payload)
@@ -81,6 +103,9 @@ func (a *API) claimOneJob(ctx context.Context) error {
 }
 
 func (a *API) runJob(ctx context.Context, jobID, leaseToken uuid.UUID, kind string, payload []byte) {
+	if a.workerSlots != nil {
+		defer func() { <-a.workerSlots }()
+	}
 	jobCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	workCtx, stopHeartbeat := context.WithCancel(jobCtx)
@@ -232,7 +257,10 @@ func (a *API) cleanupRetainedAudio(ctx context.Context) error {
 		if err := rows.Scan(&id, &storageKey); err != nil {
 			return err
 		}
-		path := filepath.Join(a.Config.FileStorageDir, filepath.FromSlash(storageKey))
+		path, pathErr := safeStoragePath(a.Config.FileStorageDir, storageKey)
+		if pathErr != nil {
+			continue
+		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -267,6 +295,10 @@ func (a *API) createExport(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(r, &input); err != nil || input.ExportType == "" {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "exportType is required")
+		return
+	}
+	if input.ExportType != "financial_entries" && input.ExportType != "cases" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_EXPORT_TYPE", "unsupported exportType")
 		return
 	}
 	if input.Filters == nil {
@@ -336,7 +368,7 @@ func (a *API) getExport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "export not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": status, "exportType": kind, "filePath": path, "errorMessage": errorMessage, "expiresAt": expires, "createdAt": created, "completedAt": completed})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": status, "exportType": kind, "downloadUrl": "/api/v1/exports/" + id.String() + "/content", "errorMessage": errorMessage, "expiresAt": expires, "createdAt": created, "completedAt": completed})
 }
 
 func (a *API) downloadExport(w http.ResponseWriter, r *http.Request) {
@@ -351,6 +383,10 @@ func (a *API) downloadExport(w http.ResponseWriter, r *http.Request) {
 	err = a.DB.QueryRow(r.Context(), `SELECT file_path,export_type,expires_at FROM export_tasks WHERE id=$1 AND owner_id=$2 AND status='completed'`, id, user.ID).Scan(&path, &kind, &expires)
 	if err != nil || path == "" || time.Now().After(expires) {
 		writeError(w, r, http.StatusNotFound, "EXPORT_NOT_AVAILABLE", "export is not available")
+		return
+	}
+	if safePath, pathErr := safeStoragePath(filepath.Join(a.Config.FileStorageDir, "exports"), filepath.Base(path)); pathErr != nil || safePath != path {
+		writeError(w, r, http.StatusNotFound, "EXPORT_NOT_AVAILABLE", "export file is not available")
 		return
 	}
 	file, err := os.Open(path)
@@ -378,7 +414,41 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 	if err := a.DB.QueryRow(ctx, `SELECT owner_id,export_type,filters FROM export_tasks WHERE id=$1`, input.ExportID).Scan(&ownerID, &kind, &filters); err != nil {
 		return err
 	}
-	path := filepath.Join(a.Config.FileStorageDir, "exports", input.ExportID.String()+".csv")
+	if _, err := a.DB.Exec(ctx, `UPDATE export_tasks SET status='running' WHERE id=$1 AND status='queued'`, input.ExportID); err != nil {
+		return err
+	}
+	path, err := safeStoragePath(filepath.Join(a.Config.FileStorageDir, "exports"), input.ExportID.String()+".csv")
+	if err != nil {
+		return err
+	}
+	var filter struct {
+		From   string   `json:"from"`
+		To     string   `json:"to"`
+		Status []string `json:"status"`
+	}
+	if len(filters) > 0 {
+		if err := json.Unmarshal(filters, &filter); err != nil {
+			return err
+		}
+	}
+	if filter.From != "" {
+		if _, err := time.Parse("2006-01-02", filter.From); err != nil {
+			return fmt.Errorf("invalid export from date")
+		}
+	}
+	if filter.To != "" {
+		if _, err := time.Parse("2006-01-02", filter.To); err != nil {
+			return fmt.Errorf("invalid export to date")
+		}
+	}
+	if filter.From != "" && filter.To != "" && filter.From > filter.To {
+		return fmt.Errorf("export from date must not be after to date")
+	}
+	for _, value := range filter.Status {
+		if value != "active" && value != "closed" && value != "archived" {
+			return fmt.Errorf("invalid case status filter")
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
 		return err
 	}
@@ -386,6 +456,12 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 	if err != nil {
 		return err
 	}
+	completed := false
+	defer func() {
+		if !completed {
+			_ = os.Remove(path)
+		}
+	}()
 	defer file.Close()
 	writer := csv.NewWriter(file)
 	switch kind {
@@ -393,7 +469,18 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 		if err := writer.Write([]string{"id", "case_id", "entry_type", "amount", "currency", "occurred_on", "category", "description"}); err != nil {
 			return err
 		}
-		rows, e := a.DB.Query(ctx, `SELECT id,coalesce(case_id::text,''),entry_type,amount_minor,currency,occurred_on,category,coalesce(description,'') FROM financial_entries WHERE owner_id=$1 AND deleted_at IS NULL ORDER BY occurred_on DESC`, ownerID)
+		query := `SELECT id,coalesce(case_id::text,''),entry_type,amount_minor,currency,occurred_on,category,coalesce(description,'') FROM financial_entries WHERE owner_id=$1 AND deleted_at IS NULL`
+		args := []any{ownerID}
+		if filter.From != "" {
+			query += " AND occurred_on >= $" + fmt.Sprint(len(args)+1) + "::date"
+			args = append(args, filter.From)
+		}
+		if filter.To != "" {
+			query += " AND occurred_on <= $" + fmt.Sprint(len(args)+1) + "::date"
+			args = append(args, filter.To)
+		}
+		query += " ORDER BY occurred_on DESC"
+		rows, e := a.DB.Query(ctx, query, args...)
 		if e != nil {
 			return e
 		}
@@ -414,7 +501,14 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 		if err := writer.Write([]string{"id", "title", "status", "updated_at"}); err != nil {
 			return err
 		}
-		rows, e := a.DB.Query(ctx, `SELECT id,title,status,updated_at FROM cases WHERE owner_id=$1 AND deleted_at IS NULL ORDER BY updated_at DESC`, ownerID)
+		query := `SELECT id,title,status,updated_at FROM cases WHERE owner_id=$1 AND deleted_at IS NULL`
+		args := []any{ownerID}
+		if len(filter.Status) > 0 {
+			query += " AND status = ANY($2::text[])"
+			args = append(args, filter.Status)
+		}
+		query += " ORDER BY updated_at DESC"
+		rows, e := a.DB.Query(ctx, query, args...)
 		if e != nil {
 			return e
 		}
@@ -446,7 +540,9 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 		return err
 	}
 	_, err = a.DB.Exec(ctx, `UPDATE export_tasks SET status='completed',file_path=$1,completed_at=now() WHERE id=$2`, path, input.ExportID)
-	_ = filters
+	if err == nil {
+		completed = true
+	}
 	return err
 }
 
@@ -661,19 +757,58 @@ func (a *API) saveTranscription(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
 	}
+	if input.CaseID != nil {
+		owner, ownerErr := a.isCaseOwner(r.Context(), user.ID, *input.CaseID)
+		if ownerErr != nil {
+			writeServerError(w, r, ownerErr)
+			return
+		}
+		if !owner {
+			writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "only the case owner can save a transcription to case matters")
+			return
+		}
+	}
+	tx, err := a.DB.Begin(r.Context())
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(r.Context())
 	if input.EventID != nil {
 		var eventCaseID *uuid.UUID
-		if err = a.DB.QueryRow(r.Context(), `SELECT case_id FROM calendar_events WHERE id=$1 AND owner_id=$2`, *input.EventID, user.ID).Scan(&eventCaseID); err != nil {
+		var eventOwner uuid.UUID
+		if err = tx.QueryRow(r.Context(), `SELECT owner_id,case_id FROM calendar_events WHERE id=$1`, *input.EventID).Scan(&eventOwner, &eventCaseID); err != nil {
 			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "event not found")
 			return
+		}
+		if input.CaseID != nil && (eventCaseID == nil || *eventCaseID != *input.CaseID) {
+			writeError(w, r, http.StatusBadRequest, "CASE_MISMATCH", "event and case must belong to the same case")
+			return
+		}
+		if eventOwner != user.ID {
+			if eventCaseID == nil || !a.caseAccessForOwnerOrCollaborator(r, user.ID, *eventCaseID) {
+				writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "event not found")
+				return
+			}
 		}
 		if eventCaseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *eventCaseID) {
 			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "event not found")
 			return
 		}
-		_, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET description=COALESCE(description,'')||E'\\n'||$1,updated_at=now() WHERE id=$2 AND owner_id=$3`, transcript, *input.EventID, user.ID)
+		if eventOwner == user.ID {
+			_, err = tx.Exec(r.Context(), `UPDATE calendar_events SET description=COALESCE(description,'')||E'\\n'||$1,updated_at=now() WHERE id=$2 AND owner_id=$3`, transcript, *input.EventID, user.ID)
+		} else {
+			_, err = tx.Exec(r.Context(), `UPDATE calendar_events SET description=COALESCE(description,'')||E'\\n'||$1,updated_at=now() WHERE id=$2`, transcript, *input.EventID)
+		}
+	}
+	if input.CaseID != nil {
+		_, err = tx.Exec(r.Context(), `INSERT INTO case_matters(case_id,matter_type,status,title,owner_id,transcript,transcription_id) VALUES($1,'other','completed','语音转写',$2,$3,$4) ON CONFLICT (case_id,transcription_id) WHERE transcription_id IS NOT NULL DO UPDATE SET transcript=EXCLUDED.transcript,status='completed',updated_at=now()`, *input.CaseID, user.ID, transcript, id)
 	}
 	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
 		writeServerError(w, r, err)
 		return
 	}
@@ -712,7 +847,11 @@ func (a *API) runTranscriptionJob(ctx context.Context, payload []byte) error {
 	if provider != "deepseek" {
 		return fmt.Errorf("unsupported transcription provider %q", provider)
 	}
-	if _, err := a.DB.Exec(ctx, `UPDATE transcriptions SET status='running',updated_at=now() WHERE id=$1 AND status='queued'`, input.TranscriptionID); err != nil {
+	var claimed bool
+	if err := a.DB.QueryRow(ctx, `UPDATE transcriptions SET status='running',updated_at=now() WHERE id=$1 AND status='queued' RETURNING true`, input.TranscriptionID).Scan(&claimed); err != nil {
+		if err == pgx.ErrNoRows {
+			return nil
+		}
 		return err
 	}
 	baseURL, apiKey, err := a.deepSeekCredential(ctx, ownerID)
@@ -735,7 +874,11 @@ func (a *API) runTranscriptionJob(ctx context.Context, payload []byte) error {
 			return fmt.Errorf("%s", message)
 		}
 	}
-	path := filepath.Join(a.Config.FileStorageDir, filepath.FromSlash(storageKey))
+	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	if err != nil {
+		_, _ = a.DB.Exec(ctx, `UPDATE transcriptions SET status='failed',error_message=$1,updated_at=now() WHERE id=$2`, err.Error(), input.TranscriptionID)
+		return err
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		_, _ = a.DB.Exec(ctx, `UPDATE transcriptions SET status='failed',error_message=$1,updated_at=now() WHERE id=$2`, err.Error(), input.TranscriptionID)
@@ -773,7 +916,12 @@ func (a *API) runFileScanJob(ctx context.Context, payload []byte) error {
 	if err := a.DB.QueryRow(ctx, `SELECT storage_key,byte_size,sha256,original_filename,content_type FROM document_versions WHERE id=$1`, input.VersionID).Scan(&storageKey, &expectedSize, &expectedHash, &originalFilename, &contentType); err != nil {
 		return err
 	}
-	path := filepath.Join(a.Config.FileStorageDir, filepath.FromSlash(storageKey))
+	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	if err != nil {
+		_, _ = a.DB.Exec(ctx, `UPDATE file_scans SET status='failed',result=$1,completed_at=now() WHERE document_version_id=$2`, err.Error(), input.VersionID)
+		_, _ = a.DB.Exec(ctx, `UPDATE document_versions SET scan_status='failed' WHERE id=$1`, input.VersionID)
+		return err
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		_, _ = a.DB.Exec(ctx, `UPDATE file_scans SET status='failed',result=$1,completed_at=now() WHERE document_version_id=$2`, err.Error(), input.VersionID)

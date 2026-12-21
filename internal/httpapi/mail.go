@@ -18,6 +18,7 @@ import (
 	"github.com/emersion/go-message/mail"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type mailProfileInput struct {
@@ -46,8 +47,12 @@ func (a *API) getMailProfile(w http.ResponseWriter, r *http.Request) {
 	var credential []byte
 	var enabled bool
 	err := a.DB.QueryRow(r.Context(), `SELECT id,provider,email,imap_host,imap_port,smtp_host,smtp_port,credential_ciphertext,enabled FROM mail_profiles WHERE user_id=$1 ORDER BY updated_at DESC LIMIT 1`, user.ID).Scan(&id, &provider, &email, &imapHost, &imapPort, &smtpHost, &smtpPort, &credential, &enabled)
-	if err != nil {
+	if err == pgx.ErrNoRows {
 		writeJSON(w, http.StatusOK, map[string]any{"configured": false})
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "id": id, "provider": provider, "email": email, "imapHost": imapHost, "imapPort": imapPort, "smtpHost": smtpHost, "smtpPort": smtpPort, "enabled": enabled, "credentialConfigured": len(credential) > 0})

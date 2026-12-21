@@ -376,6 +376,10 @@ func (a *API) updateBill(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusConflict, "BILL_NOT_DRAFT", "only a draft bill can remain or return to draft")
 		return
 	}
+	if currentStatus == "paid" && input.Status == "void" {
+		writeError(w, r, http.StatusConflict, "BILL_PAID", "a paid bill cannot be voided")
+		return
+	}
 	if input.CaseID != nil && !a.isCaseOwnerOrNotFound(w, r, user.ID, *input.CaseID) {
 		return
 	}
@@ -383,7 +387,7 @@ func (a *API) updateBill(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "client not found")
 		return
 	}
-	_, err = tx.Exec(r.Context(), `UPDATE bills SET case_id=COALESCE($1,case_id),client_id=COALESCE($2,client_id),bill_number=COALESCE(NULLIF($3,''),bill_number),currency=COALESCE(NULLIF($4,''),currency),issued_on=COALESCE($5,issued_on),due_on=COALESCE($6,due_on),notes=COALESCE($7,notes),status=COALESCE(NULLIF($8,''),status),updated_at=now() WHERE id=$9 AND owner_id=$10`, input.CaseID, input.ClientID, strings.TrimSpace(input.BillNumber), input.Currency, issuedOn, dueOn, nullableString(input.Notes), input.Status, billID, user.ID)
+	_, err = tx.Exec(r.Context(), `UPDATE bills SET case_id=CASE WHEN $1::uuid IS NOT NULL THEN $1 ELSE case_id END,client_id=CASE WHEN $2::uuid IS NOT NULL THEN $2 ELSE client_id END,bill_number=COALESCE(NULLIF($3,''),bill_number),currency=COALESCE(NULLIF($4,''),currency),issued_on=CASE WHEN $5::date IS NOT NULL THEN $5 ELSE issued_on END,due_on=CASE WHEN $6::date IS NOT NULL THEN $6 ELSE due_on END,notes=CASE WHEN $7::text IS NOT NULL THEN $7 ELSE notes END,status=COALESCE(NULLIF($8,''),status),updated_at=now() WHERE id=$9 AND owner_id=$10`, input.CaseID, input.ClientID, strings.TrimSpace(input.BillNumber), input.Currency, issuedOn, dueOn, nullableString(input.Notes), input.Status, billID, user.ID)
 	if err != nil {
 		if strings.Contains(err.Error(), "bills_owner_id_bill_number_key") {
 			writeError(w, r, http.StatusConflict, "BILL_NUMBER_EXISTS", "billNumber already exists")

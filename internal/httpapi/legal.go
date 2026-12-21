@@ -17,6 +17,10 @@ func (a *API) listLegalDocuments(w http.ResponseWriter, r *http.Request) {
 		WHERE ($1 = '' OR title ILIKE '%' || $1 || '%' OR document_number ILIKE '%' || $1 || '%')
 		ORDER BY coalesce(effective_on,published_on) DESC NULLS LAST, title LIMIT 200`, query)
 	if err != nil {
+		if strings.Contains(err.Error(), "case_legal_links_case_id_legal_document_id_legal_article_id_key") {
+			writeError(w, r, http.StatusConflict, "LEGAL_LINK_EXISTS", "legal link already exists")
+			return
+		}
 		writeServerError(w, r, err)
 		return
 	}
@@ -82,9 +86,33 @@ func (a *API) createCaseLawLink(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "legalDocumentId is required")
 		return
 	}
+	if input.LegalArticleID != nil {
+		var belongs bool
+		if err := a.DB.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM legal_articles WHERE id=$1 AND document_id=$2)`, *input.LegalArticleID, input.LegalDocumentID).Scan(&belongs); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		if !belongs {
+			writeError(w, r, http.StatusBadRequest, "INVALID_LEGAL_ARTICLE", "legalArticleId does not belong to legalDocumentId")
+			return
+		}
+	}
+	var legalDocumentExists bool
+	if err := a.DB.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM legal_documents WHERE id=$1)`, input.LegalDocumentID).Scan(&legalDocumentExists); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !legalDocumentExists {
+		writeError(w, r, http.StatusNotFound, "LEGAL_DOCUMENT_NOT_FOUND", "legal document not found")
+		return
+	}
 	var id uuid.UUID
 	err = a.DB.QueryRow(r.Context(), `INSERT INTO case_legal_links(case_id,legal_document_id,legal_article_id,link_reason,linked_by) VALUES($1,$2,$3,$4,$5) RETURNING id`, caseID, input.LegalDocumentID, input.LegalArticleID, nullableString(input.Reason), user.ID).Scan(&id)
 	if err != nil {
+		if strings.Contains(err.Error(), "case_legal_links_case_id_legal_document_id_legal_article_id_key") {
+			writeError(w, r, http.StatusConflict, "LEGAL_LINK_EXISTS", "legal link already exists")
+			return
+		}
 		writeServerError(w, r, err)
 		return
 	}

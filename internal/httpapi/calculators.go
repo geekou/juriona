@@ -29,12 +29,20 @@ func (a *API) calculate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusBadRequest, "INVALID_AMOUNT", err.Error())
 			return
 		}
+		if minor > 9_000_000_000_000_000_000 {
+			writeError(w, r, http.StatusBadRequest, "INVALID_AMOUNT", "amount is too large")
+			return
+		}
 		result, detail := progressiveFee(minor, []feeTier{{1000000, 5000}, {10000000, 250}, {20000000, 200}, {50000000, 150}, {100000000, 100}, {200000000, 90}, {500000000, 80}, {1000000000, 70}, {2000000000, 60}, {0, 50}})
 		writeJSON(w, http.StatusOK, map[string]any{"calculator": kind, "jurisdiction": "CN_MAINLAND", "currency": "CNY", "input": map[string]any{"amount": input.Amount}, "result": formatAmountMinor(result), "detail": detail, "rounding": "按分保存，分段计算后四舍五入至分", "verificationStatus": "verified"})
 	case "preservation_fee":
 		minor, err := parseAmountMinor(input.Amount)
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, "INVALID_AMOUNT", err.Error())
+			return
+		}
+		if minor > 9_000_000_000_000_000_000 {
+			writeError(w, r, http.StatusBadRequest, "INVALID_AMOUNT", "amount is too large")
 			return
 		}
 		var result int64
@@ -53,6 +61,10 @@ func (a *API) calculate(w http.ResponseWriter, r *http.Request) {
 		principal, err := parseAmountMinor(input.Principal)
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, "INVALID_AMOUNT", err.Error())
+			return
+		}
+		if principal > 9_000_000_000_000_000_000 {
+			writeError(w, r, http.StatusBadRequest, "INVALID_AMOUNT", "principal is too large")
 			return
 		}
 		start, err := time.Parse("2006-01-02", input.StartDate)

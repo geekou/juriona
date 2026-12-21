@@ -187,11 +187,11 @@ func (a *API) dashboard(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	if err := a.DB.QueryRow(r.Context(), `SELECT count(*) FROM tasks t LEFT JOIN case_collaborations cc ON cc.case_id=t.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE (t.owner_id=$1 OR (cc.user_id IS NOT NULL AND t.visibility='collaborative')) AND t.status='pending'`, user.ID).Scan(&tasks); err != nil {
+	if err := a.DB.QueryRow(r.Context(), `SELECT count(*) FROM tasks t LEFT JOIN case_collaborations cc ON cc.case_id=t.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE (t.owner_id=$1 OR (t.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=t.case_id AND c.owner_id=$1 AND c.deleted_at IS NULL)))) AND t.status='pending'`, user.ID).Scan(&tasks); err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	if err := a.DB.QueryRow(r.Context(), `SELECT count(*) FROM calendar_events e LEFT JOIN case_collaborations cc ON cc.case_id=e.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE (e.owner_id=$1 OR (cc.user_id IS NOT NULL AND e.visibility='collaborative')) AND e.status='pending'`, user.ID).Scan(&events); err != nil {
+	if err := a.DB.QueryRow(r.Context(), `SELECT count(*) FROM calendar_events e LEFT JOIN case_collaborations cc ON cc.case_id=e.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE (e.owner_id=$1 OR (e.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=e.case_id AND c.owner_id=$1 AND c.deleted_at IS NULL)))) AND e.status='pending'`, user.ID).Scan(&events); err != nil {
 		writeServerError(w, r, err)
 		return
 	}

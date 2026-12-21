@@ -234,6 +234,9 @@ func (a *API) runBackupJob(ctx context.Context, payload []byte) error {
 	}
 	_, _ = a.DB.Exec(ctx, `UPDATE backup_runs SET status='running' WHERE id=$1`, input.BackupID)
 	dir := filepath.Join(a.Config.BackupDir, input.BackupID.String())
+	if err := validateBackupRoots(a.Config.FileStorageDir, a.Config.BackupDir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
@@ -312,6 +315,24 @@ func (a *API) runBackupJob(ctx context.Context, payload []byte) error {
 	}
 	_, err = a.DB.Exec(ctx, `UPDATE backup_runs SET status='succeeded',database_dump_path=$1,attachment_archive_path=$2,manifest_path=$3,sha256=$4,encrypted_data_key=$5,encryption_key_version=$6,completed_at=now() WHERE id=$7`, dbDump, archive, manifestPath, hash, sealedKey, keyVersion, input.BackupID)
 	return err
+}
+
+func validateBackupRoots(fileRoot, backupRoot string) error {
+	files, err := filepath.Abs(fileRoot)
+	if err != nil {
+		return err
+	}
+	backups, err := filepath.Abs(backupRoot)
+	if err != nil {
+		return err
+	}
+	if relative, err := filepath.Rel(files, backups); err == nil && (relative == "." || !strings.HasPrefix(relative, ".."+string(filepath.Separator))) {
+		return fmt.Errorf("backup directory must not be inside file storage directory")
+	}
+	if relative, err := filepath.Rel(backups, files); err == nil && (relative == "." || !strings.HasPrefix(relative, ".."+string(filepath.Separator))) {
+		return fmt.Errorf("file storage directory must not be inside backup directory")
+	}
+	return nil
 }
 
 func pgPassEscape(value string) string {

@@ -22,7 +22,7 @@ func (a *API) listMatters(w http.ResponseWriter, r *http.Request) {
 	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
-	rows, err := a.DB.Query(r.Context(), `SELECT id,matter_type,status,title,owner_id,due_date,created_at,updated_at FROM case_matters WHERE case_id=$1 ORDER BY due_date NULLS LAST,created_at`, caseID)
+	rows, err := a.DB.Query(r.Context(), `SELECT id,matter_type,status,title,coalesce(transcript,''),owner_id,due_date,created_at,updated_at FROM case_matters WHERE case_id=$1 ORDER BY due_date NULLS LAST,created_at`, caseID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -31,14 +31,14 @@ func (a *API) listMatters(w http.ResponseWriter, r *http.Request) {
 	items := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, ownerID uuid.UUID
-		var matterType, status, title string
+		var matterType, status, title, transcript string
 		var dueDate *time.Time
 		var createdAt, updatedAt time.Time
-		if err := rows.Scan(&id, &matterType, &status, &title, &ownerID, &dueDate, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&id, &matterType, &status, &title, &transcript, &ownerID, &dueDate, &createdAt, &updatedAt); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
-		items = append(items, map[string]any{"id": id, "matterType": matterType, "status": status, "title": title, "ownerId": ownerID, "dueDate": dueDate, "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, map[string]any{"id": id, "matterType": matterType, "status": status, "title": title, "transcript": transcript, "ownerId": ownerID, "dueDate": dueDate, "createdAt": createdAt, "updatedAt": updatedAt})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -49,6 +49,15 @@ func (a *API) createMatter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "only the case owner can update matters")
+		return
+	}
 	var input matterInput
 	if err := decodeJSON(r, &input); err != nil || strings.TrimSpace(input.Title) == "" || strings.TrimSpace(input.MatterType) == "" {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "matterType and title are required")
@@ -91,6 +100,15 @@ func (a *API) updateMatter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "only the case owner can update matters")
+		return
+	}
 	var input matterInput
 	if err := decodeJSON(r, &input); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid matter body")
@@ -174,7 +192,7 @@ func (a *API) createConflictCheck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
 	}
-	rows, err := a.DB.Query(r.Context(), `SELECT DISTINCT c.id,c.title,p.name,p.party_role,'case_party' FROM cases c JOIN case_parties p ON p.case_id=c.id WHERE c.deleted_at IS NULL AND (c.owner_id=$1 OR EXISTS(SELECT 1 FROM case_collaborations cc WHERE cc.case_id=c.id AND cc.user_id=$1 AND cc.revoked_at IS NULL)) AND EXISTS (SELECT 1 FROM jsonb_array_elements_text($2::jsonb) AS q(value) WHERE p.name ILIKE '%'||q.value||'%') ORDER BY c.title`, user.ID, mustJSON(input.Names))
+	rows, err := a.DB.Query(r.Context(), `SELECT DISTINCT c.id,c.title,p.name,p.party_role,'case_party' FROM cases c JOIN case_parties p ON p.case_id=c.id WHERE c.deleted_at IS NULL AND (c.owner_id=$1 OR EXISTS(SELECT 1 FROM case_collaborations cc WHERE cc.case_id=c.id AND cc.user_id=$1 AND cc.revoked_at IS NULL)) AND ($3::uuid IS NULL OR c.id<>$3) AND EXISTS (SELECT 1 FROM jsonb_array_elements_text($2::jsonb) AS q(value) WHERE p.name ILIKE '%'||q.value||'%') ORDER BY c.title`, user.ID, mustJSON(input.Names), input.CaseID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return

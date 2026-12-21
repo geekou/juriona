@@ -1,12 +1,8 @@
 package httpapi
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -41,41 +37,6 @@ type aiProfileInput struct {
 	Enabled     *bool  `json:"enabled"`
 }
 
-type deepSeekMessage struct {
-	Role             string `json:"role"`
-	Content          string `json:"content,omitempty"`
-	ReasoningContent string `json:"reasoning_content,omitempty"`
-}
-
-type deepSeekRequest struct {
-	Model           string            `json:"model"`
-	Messages        []deepSeekMessage `json:"messages"`
-	Tools           []map[string]any  `json:"tools,omitempty"`
-	Stream          bool              `json:"stream"`
-	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
-	Thinking        map[string]string `json:"thinking,omitempty"`
-	UserID          string            `json:"user_id,omitempty"`
-	SafetyCheck     map[string]string `json:"safety_check,omitempty"`
-}
-
-type deepSeekChunk struct {
-	Choices []struct {
-		Delta struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
-		} `json:"delta"`
-		ServerToolEvent json.RawMessage `json:"server_tool_event"`
-		ServerToolCalls json.RawMessage `json:"server_tool_calls"`
-		Annotations     json.RawMessage `json:"annotations"`
-		FinishReason    *string         `json:"finish_reason"`
-	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-		Code    string `json:"code"`
-	} `json:"error,omitempty"`
-}
-
-var aiRunLocks sync.Map
 var aiRunCancels sync.Map
 
 func (a *API) createAISession(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +89,10 @@ func (a *API) updateAIProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	if input.BaseURL == "" {
 		input.BaseURL = a.Config.DeepSeekBaseURL
+	}
+	if err := validateAIBaseURL(input.BaseURL, a.Config.Environment); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_BASE_URL", err.Error())
+		return
 	}
 	if input.Thinking == "" {
 		input.Thinking = "high"
@@ -316,8 +281,13 @@ func (a *API) cancelAIRun(w http.ResponseWriter, r *http.Request) {
 	if status == "queued" || status == "running" {
 		a.finishAIRun(r.Context(), runID, "AI_CANCELLED", "AI run cancelled by user")
 	}
+	_ = a.DB.QueryRow(r.Context(), `SELECT status FROM ai_runs WHERE id=$1 AND user_id=$2`, runID, user.ID).Scan(&status)
 	a.audit(r.Context(), &user.ID, "cancel", "ai_run", &runID, nil)
-	writeJSON(w, http.StatusOK, map[string]any{"id": runID, "status": "failed", "errorCode": "AI_CANCELLED"})
+	response := map[string]any{"id": runID, "status": status}
+	if status == "failed" {
+		response["errorCode"] = "AI_CANCELLED"
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (a *API) streamAIRun(w http.ResponseWriter, r *http.Request) {
@@ -389,162 +359,6 @@ func (a *API) streamAIRun(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = a.DB.QueryRow(r.Context(), `SELECT status FROM ai_runs WHERE id=$1`, runID).Scan(&status)
 	}
-}
-
-func (a *API) runDeepSeek(ctx context.Context, runID, sessionID uuid.UUID, user User, caseID *uuid.UUID, input aiRunInput) {
-	lockValue, _ := aiRunLocks.LoadOrStore(runID.String(), &sync.Mutex{})
-	lockValue.(*sync.Mutex).Lock()
-	defer lockValue.(*sync.Mutex).Unlock()
-	defer aiRunLocks.Delete(runID.String())
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	aiRunCancels.Store(runID.String(), cancel)
-	defer aiRunCancels.Delete(runID.String())
-	_, _ = a.DB.Exec(ctx, `UPDATE ai_runs SET status='running',started_at=now() WHERE id=$1`, runID)
-	profileBaseURL, profileModel := a.Config.DeepSeekBaseURL, a.Config.DeepSeekModel
-	apiKey := ""
-	var storedKey []byte
-	var keyVersion string
-	_ = a.DB.QueryRow(ctx, `SELECT base_url,model,api_key_ciphertext,coalesce(api_key_key_version,'') FROM ai_profiles WHERE user_id=$1 AND provider='deepseek' AND enabled=true`, user.ID).Scan(&profileBaseURL, &profileModel, &storedKey, &keyVersion)
-	if len(storedKey) > 0 {
-		decrypted, err := a.openSecret(ctx, storedKey, keyVersion)
-		if err != nil {
-			a.finishAIRun(ctx, runID, "AI_CREDENTIAL_ERROR", "failed to decrypt DeepSeek credential")
-			return
-		}
-		apiKey = decrypted
-	}
-	if apiKey == "" {
-		a.finishAIRun(ctx, runID, "AI_NOT_CONFIGURED", "DeepSeek API key is not configured")
-		return
-	}
-	historyQuery := `SELECT role,coalesce(content,''),coalesce(reasoning_content,'') FROM ai_messages WHERE session_id=$1 ORDER BY created_at`
-	historyArgs := []any{sessionID}
-	if input.ExternalScope == "public_search" {
-		historyQuery = `SELECT role,coalesce(content,''),coalesce(reasoning_content,'') FROM ai_messages WHERE run_id=$1 ORDER BY created_at`
-		historyArgs = []any{runID}
-	}
-	rows, err := a.DB.Query(ctx, historyQuery, historyArgs...)
-	if err != nil {
-		a.finishAIRun(ctx, runID, "AI_HISTORY_ERROR", "failed to load AI history")
-		return
-	}
-	messages := make([]deepSeekMessage, 0)
-	for rows.Next() {
-		var role, content, reasoning string
-		if err := rows.Scan(&role, &content, &reasoning); err != nil {
-			rows.Close()
-			a.finishAIRun(ctx, runID, "AI_HISTORY_ERROR", "failed to load AI history")
-			return
-		}
-		messages = append(messages, deepSeekMessage{Role: role, Content: content, ReasoningContent: reasoning})
-	}
-	rows.Close()
-	thinking := input.Thinking
-	if thinking == "" {
-		thinking = "high"
-	}
-	if thinking != "none" && thinking != "low" && thinking != "high" && thinking != "max" {
-		thinking = "high"
-	}
-	request := deepSeekRequest{Model: profileModel, Messages: messages, Stream: true, ReasoningEffort: thinking, Thinking: map[string]string{"type": "enabled"}, UserID: "juriona_" + user.ID.String(), SafetyCheck: map[string]string{"level": "high"}}
-	if input.ExternalScope == "public_search" {
-		request.Tools = []map[string]any{{"type": "deepseek_web_search", "name": "deepseek_web_search"}, {"type": "deepseek_read_url", "name": "deepseek_read_url"}}
-	}
-	if thinking == "none" {
-		request.Thinking = map[string]string{"type": "disabled"}
-		request.ReasoningEffort = "none"
-	}
-	body, _ := json.Marshal(request)
-	endpoint := strings.TrimRight(profileBaseURL, "/") + "/chat/completions"
-	httpRequest, err := http.NewRequestWithContext(runCtx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		a.finishAIRun(ctx, runID, "AI_REQUEST_ERROR", err.Error())
-		return
-	}
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Authorization", "Bearer "+apiKey)
-	response, err := (&http.Client{Timeout: 15 * time.Minute}).Do(httpRequest)
-	if err != nil {
-		a.finishAIRun(ctx, runID, "AI_REQUEST_ERROR", err.Error())
-		return
-	}
-	defer response.Body.Close()
-	if response.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-		a.finishAIRun(ctx, runID, fmt.Sprintf("AI_HTTP_%d", response.StatusCode), string(data))
-		return
-	}
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 64*1024), 4<<20)
-	var fullContent, fullReasoning strings.Builder
-	sequence := 1
-	for scanner.Scan() {
-		if caseID != nil {
-			allowed, accessErr := a.canAccessCase(runCtx, user.ID, *caseID)
-			if accessErr != nil || !allowed {
-				cancel()
-				a.finishAIRun(ctx, runID, "CASE_ACCESS_REVOKED", "case access was revoked during the AI run")
-				return
-			}
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			break
-		}
-		var chunk deepSeekChunk
-		if json.Unmarshal([]byte(data), &chunk) != nil {
-			continue
-		}
-		if chunk.Error != nil {
-			a.finishAIRun(ctx, runID, chunk.Error.Code, chunk.Error.Message)
-			return
-		}
-		if len(chunk.Choices) == 0 {
-			continue
-		}
-		delta := chunk.Choices[0].Delta
-		if len(chunk.Choices[0].ServerToolEvent) > 0 && string(chunk.Choices[0].ServerToolEvent) != "null" {
-			sequence++
-			a.addAIEvent(ctx, runID, sequence, "tool.event", json.RawMessage(chunk.Choices[0].ServerToolEvent))
-		}
-		if len(chunk.Choices[0].ServerToolCalls) > 0 && string(chunk.Choices[0].ServerToolCalls) != "null" {
-			sequence++
-			a.addAIEvent(ctx, runID, sequence, "tool.calls", json.RawMessage(chunk.Choices[0].ServerToolCalls))
-		}
-		if len(chunk.Choices[0].Annotations) > 0 && string(chunk.Choices[0].Annotations) != "null" {
-			sequence++
-			a.addAIEvent(ctx, runID, sequence, "citation", json.RawMessage(chunk.Choices[0].Annotations))
-		}
-		if delta.Content != "" {
-			fullContent.WriteString(delta.Content)
-			sequence++
-			a.addAIEvent(ctx, runID, sequence, "message.delta", map[string]any{"content": delta.Content})
-		}
-		if delta.ReasoningContent != "" {
-			fullReasoning.WriteString(delta.ReasoningContent)
-			sequence++
-			a.addAIEvent(ctx, runID, sequence, "reasoning.delta", map[string]any{"content": delta.ReasoningContent})
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		a.finishAIRun(ctx, runID, "AI_STREAM_ERROR", err.Error())
-		return
-	}
-	if runCtx.Err() != nil {
-		a.finishAIRun(ctx, runID, "AI_CANCELLED", "AI run cancelled")
-		return
-	}
-	_, _ = a.DB.Exec(ctx, `INSERT INTO ai_messages(run_id,session_id,role,content,reasoning_content) VALUES($1,$2,'assistant',$3,$4)`, runID, sessionID, fullContent.String(), fullReasoning.String())
-	a.addAIEvent(ctx, runID, sequence+1, "run.completed", map[string]any{"content": fullContent.String()})
-	_, _ = a.DB.Exec(ctx, `UPDATE ai_runs SET status='completed',completed_at=now() WHERE id=$1`, runID)
 }
 
 type approvedDocument struct {

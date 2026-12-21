@@ -10,12 +10,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type deepSeekFileResponse struct {
@@ -87,7 +87,11 @@ func (a *API) uploadDeepSeekFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusServiceUnavailable, "AI_NOT_CONFIGURED", "DeepSeek credential is not configured")
 		return
 	}
-	path := filepath.Join(a.Config.FileStorageDir, filepath.FromSlash(storageKey))
+	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "FILE_NOT_FOUND", "document content is not available")
+		return
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "FILE_NOT_FOUND", "document content is not available")
@@ -300,7 +304,12 @@ func (a *API) ocrDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if err = tx.QueryRow(r.Context(), `INSERT INTO document_ai_jobs(owner_id,document_id,document_version_id,kind,purpose) VALUES($1,$2,$3,'ocr',$4) RETURNING id`, user.ID, documentID, versionID, input.Purpose).Scan(&jobID); err != nil {
+	err = tx.QueryRow(r.Context(), `INSERT INTO document_ai_jobs(owner_id,document_id,document_version_id,kind,purpose) VALUES($1,$2,$3,'ocr',$4) ON CONFLICT (document_version_id,purpose) WHERE status IN ('queued','running') DO NOTHING RETURNING id`, user.ID, documentID, versionID, input.Purpose).Scan(&jobID)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			writeError(w, r, http.StatusConflict, "OCR_ALREADY_RUNNING", "an OCR job is already queued or running")
+			return
+		}
 		writeServerError(w, r, err)
 		return
 	}
@@ -324,8 +333,18 @@ func (a *API) runDocumentOCRJob(ctx context.Context, payload []byte) error {
 		return err
 	}
 	var ownerID, documentID, versionID, caseID uuid.UUID
-	var purpose, storageKey, filename, scanStatus string
-	if err := a.DB.QueryRow(ctx, `SELECT j.owner_id,j.document_id,j.document_version_id,d.case_id,j.purpose,v.storage_key,v.original_filename,v.scan_status FROM document_ai_jobs j JOIN document_versions v ON v.id=j.document_version_id JOIN documents d ON d.id=j.document_id WHERE j.id=$1`, input.JobID).Scan(&ownerID, &documentID, &versionID, &caseID, &purpose, &storageKey, &filename, &scanStatus); err != nil {
+	var purpose, storageKey, filename, scanStatus, jobStatus string
+	if err := a.DB.QueryRow(ctx, `SELECT j.owner_id,j.document_id,j.document_version_id,d.case_id,j.purpose,v.storage_key,v.original_filename,v.scan_status,j.status FROM document_ai_jobs j JOIN document_versions v ON v.id=j.document_version_id JOIN documents d ON d.id=j.document_id WHERE j.id=$1`, input.JobID).Scan(&ownerID, &documentID, &versionID, &caseID, &purpose, &storageKey, &filename, &scanStatus, &jobStatus); err != nil {
+		return err
+	}
+	if jobStatus != "queued" {
+		return nil
+	}
+	var claimed bool
+	if err := a.DB.QueryRow(ctx, `UPDATE document_ai_jobs SET status='running' WHERE id=$1 AND status='queued' RETURNING true`, input.JobID).Scan(&claimed); err != nil {
+		if err == pgx.ErrNoRows {
+			return nil
+		}
 		return err
 	}
 	allowed, accessErr := a.canAccessCase(ctx, ownerID, caseID)
@@ -355,7 +374,10 @@ func (a *API) runDocumentOCRJob(ctx context.Context, payload []byte) error {
 		_, _ = a.DB.Exec(ctx, `UPDATE document_ai_jobs SET status='failed',error_message=$1,completed_at=now() WHERE id=$2`, message, input.JobID)
 		return fmt.Errorf("%s", message)
 	}
-	path := filepath.Join(a.Config.FileStorageDir, filepath.FromSlash(storageKey))
+	path, err := safeStoragePath(a.Config.FileStorageDir, storageKey)
+	if err != nil {
+		return fmt.Errorf("unsafe document storage path")
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return err

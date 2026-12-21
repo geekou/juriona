@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/smtp"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -28,7 +27,7 @@ type mailDraftInput struct {
 
 func (a *API) listMailDrafts(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	rows, err := a.DB.Query(r.Context(), `SELECT id,case_id,to_addresses,cc_addresses,subject,body,status,created_at,updated_at FROM mail_drafts WHERE user_id=$1 AND status='draft' ORDER BY updated_at DESC LIMIT 100`, user.ID)
+	rows, err := a.DB.Query(r.Context(), `SELECT id,case_id,to_addresses,cc_addresses,subject,body,status,created_at,updated_at FROM mail_drafts WHERE user_id=$1 AND status IN ('draft','sending','sent_unknown') ORDER BY updated_at DESC LIMIT 100`, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -197,12 +196,14 @@ func (a *API) sendMailDraft(w http.ResponseWriter, r *http.Request) {
 	var to, cc []byte
 	var draftCase *uuid.UUID
 	var subject, body string
-	err = a.DB.QueryRow(r.Context(), `SELECT case_id,to_addresses,cc_addresses,subject,body FROM mail_drafts WHERE id=$1 AND user_id=$2 AND status='draft'`, draftID, user.ID).Scan(&draftCase, &to, &cc, &subject, &body)
+	sendingToken := uuid.New()
+	err = a.DB.QueryRow(r.Context(), `UPDATE mail_drafts SET status='sending',sending_started_at=now(),sending_token=$3,updated_at=now() WHERE id=$1 AND user_id=$2 AND status='draft' RETURNING case_id,to_addresses,cc_addresses,subject,body`, draftID, user.ID, sendingToken).Scan(&draftCase, &to, &cc, &subject, &body)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "draft not found")
+		writeError(w, r, http.StatusConflict, "DRAFT_ALREADY_SENDING", "draft is already being sent or is no longer editable")
 		return
 	}
 	if draftCase != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *draftCase) {
+		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "draft not found")
 		return
 	}
@@ -210,15 +211,18 @@ func (a *API) sendMailDraft(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(to, &recipients)
 	_ = json.Unmarshal(cc, &ccRecipients)
 	if len(recipients) == 0 || subject == "" {
+		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
 		writeError(w, r, http.StatusBadRequest, "INVALID_DRAFT", "draft needs recipients and subject")
 		return
 	}
 	if err := validateOutgoingMail(recipients, ccRecipients, subject); err != nil {
+		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
 		writeError(w, r, http.StatusBadRequest, "INVALID_MAIL_ADDRESS", err.Error())
 		return
 	}
 	attachments, err := a.draftAttachments(r, draftID, user.ID)
 	if err != nil {
+		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
 		if strings.Contains(err.Error(), "document scan has not passed") {
 			writeError(w, r, http.StatusConflict, "DOCUMENT_SCAN_REQUIRED", err.Error())
 			return
@@ -228,20 +232,50 @@ func (a *API) sendMailDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, err := buildMailMIME(email, recipients, ccRecipients, subject, body, attachments)
 	if err != nil {
+		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
 		writeServerError(w, r, err)
 		return
 	}
 	if err := deliverSMTP(email, smtpAddr, code, append(append([]string{}, recipients...), ccRecipients...), raw); err != nil {
+		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
 		writeError(w, r, http.StatusBadGateway, "MAIL_SEND_FAILED", err.Error())
 		return
 	}
-	_, err = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='sent',updated_at=now() WHERE id=$1 AND user_id=$2`, draftID, user.ID)
+	_, err = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='sent',sending_started_at=NULL,sending_token=NULL,updated_at=now() WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
 	if err != nil {
-		writeServerError(w, r, err)
+		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='sent_unknown',sending_started_at=NULL,updated_at=now() WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
+		writeError(w, r, http.StatusAccepted, "MAIL_SENT_STATUS_UNKNOWN", "mail was submitted but draft status could not be persisted")
 		return
 	}
 	a.audit(r.Context(), &user.ID, "send", "mail_draft", &draftID, map[string]any{"recipient_count": len(recipients) + len(ccRecipients)})
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": draftID, "status": "sent"})
+}
+
+func (a *API) resolveMailDraftSent(w http.ResponseWriter, r *http.Request) {
+	draftID, err := uuid.Parse(chi.URLParam(r, "draftID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid draft id")
+		return
+	}
+	var input struct {
+		Confirmed bool `json:"confirmed"`
+	}
+	if err := decodeJSON(r, &input); err != nil || !input.Confirmed {
+		writeError(w, r, http.StatusBadRequest, "CONFIRMATION_REQUIRED", "confirm that the email was submitted before resolving status")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	result, err := a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='sent',sending_started_at=NULL,sending_token=NULL,updated_at=now() WHERE id=$1 AND user_id=$2 AND status IN ('sending','sent_unknown')`, draftID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusConflict, "DRAFT_NOT_SENT_UNKNOWN", "draft does not need send-status resolution")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "resolve_sent", "mail_draft", &draftID, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"id": draftID, "status": "sent"})
 }
 
 type mailAttachment struct {
@@ -251,7 +285,7 @@ type mailAttachment struct {
 }
 
 func (a *API) draftAttachments(r *http.Request, draftID, userID uuid.UUID) ([]mailAttachment, error) {
-	rows, err := a.DB.Query(r.Context(), `SELECT v.original_filename,v.content_type,v.storage_key,v.scan_status FROM mail_draft_attachments da JOIN document_versions v ON v.id=da.document_version_id JOIN mail_drafts md ON md.id=da.draft_id WHERE da.draft_id=$1 AND md.user_id=$2`, draftID, userID)
+	rows, err := a.DB.Query(r.Context(), `SELECT v.original_filename,v.content_type,v.storage_key,v.scan_status,d.case_id,d.owner_id,d.visibility,d.download_allowed FROM mail_draft_attachments da JOIN document_versions v ON v.id=da.document_version_id JOIN documents d ON d.id=v.document_id JOIN cases c ON c.id=d.case_id AND c.deleted_at IS NULL JOIN mail_drafts md ON md.id=da.draft_id WHERE da.draft_id=$1 AND md.user_id=$2 AND d.deleted_at IS NULL`, draftID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -259,13 +293,24 @@ func (a *API) draftAttachments(r *http.Request, draftID, userID uuid.UUID) ([]ma
 	items := make([]mailAttachment, 0)
 	for rows.Next() {
 		var name, typ, key, scanStatus string
-		if err := rows.Scan(&name, &typ, &key, &scanStatus); err != nil {
+		var caseID uuid.UUID
+		var ownerID uuid.UUID
+		var visibility string
+		var downloadAllowed bool
+		if err := rows.Scan(&name, &typ, &key, &scanStatus, &caseID, &ownerID, &visibility, &downloadAllowed); err != nil {
 			return nil, err
+		}
+		if !a.caseAccessForOwnerOrCollaborator(r, userID, caseID) || (ownerID != userID && (visibility != "shared" || !downloadAllowed)) {
+			return nil, fmt.Errorf("document is no longer available for this draft")
 		}
 		if scanStatus != "passed" {
 			return nil, fmt.Errorf("document scan has not passed")
 		}
-		items = append(items, mailAttachment{safeFilename(name), typ, filepath.Join(a.Config.FileStorageDir, filepath.FromSlash(key))})
+		path, err := safeStoragePath(a.Config.FileStorageDir, key)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, mailAttachment{safeFilename(name), typ, path})
 	}
 	return items, nil
 }

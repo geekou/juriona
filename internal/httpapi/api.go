@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +48,7 @@ type API struct {
 	runtime     *agentRuntime
 	runtimeOnce sync.Once
 	workerOnce  sync.Once
+	workerSlots chan struct{}
 }
 
 func (a *API) secretManager() security.SecretManager {
@@ -148,6 +151,7 @@ func (a *API) Routes() http.Handler {
 			r.Patch("/mail/drafts/{draftID}", a.updateMailDraft)
 			r.Post("/mail/drafts/{draftID}/attachments", a.attachMailDraft)
 			r.Post("/mail/drafts/{draftID}/send", a.sendMailDraft)
+			r.Post("/mail/drafts/{draftID}/resolve-sent", a.resolveMailDraftSent)
 			r.Post("/conflict-checks", a.createConflictCheck)
 			r.Get("/financial-entries", a.listFinancialEntries)
 			r.Post("/financial-entries", a.createFinancialEntry)
@@ -372,7 +376,7 @@ func (a *API) canAccessCase(ctx context.Context, userID, caseID uuid.UUID) (bool
 	err := a.DB.QueryRow(ctx, `SELECT EXISTS(
 		SELECT 1 FROM cases WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL
 		UNION ALL
-		SELECT 1 FROM case_collaborations WHERE case_id = $1 AND user_id = $2 AND revoked_at IS NULL
+		SELECT 1 FROM case_collaborations cc JOIN cases c ON c.id=cc.case_id AND c.deleted_at IS NULL WHERE cc.case_id = $1 AND cc.user_id = $2 AND cc.revoked_at IS NULL
 	)`, caseID, userID).Scan(&allowed)
 	return allowed, err
 }
@@ -453,6 +457,40 @@ func pathForStorage(root string, id uuid.UUID) string {
 
 func ensureStoragePath(path string) error {
 	return os.MkdirAll(filepath.Dir(path), 0o750)
+}
+
+func safeStoragePath(root, storageKey string) (string, error) {
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	path, err := filepath.Abs(filepath.Join(root, filepath.FromSlash(storageKey)))
+	if err != nil {
+		return "", err
+	}
+	relative, err := filepath.Rel(rootPath, path)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("storage path escapes file storage root")
+	}
+	return path, nil
+}
+
+func validateAIBaseURL(value, environment string) error {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("baseUrl must be an absolute HTTP URL")
+	}
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && !strings.EqualFold(environment, "production")) {
+		return fmt.Errorf("baseUrl must use HTTPS")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("baseUrl cannot target localhost")
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast()) {
+		return fmt.Errorf("baseUrl cannot target a private network address")
+	}
+	return nil
 }
 
 func parseTime(value string) (*time.Time, error) {

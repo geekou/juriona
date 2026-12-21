@@ -50,6 +50,10 @@ func (a *API) createClient(w http.ResponseWriter, r *http.Request) {
 	if input.ClientType == "" {
 		input.ClientType = "individual"
 	}
+	if input.ClientType != "individual" && input.ClientType != "company" && input.ClientType != "other" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_CLIENT_TYPE", "clientType is invalid")
+		return
+	}
 	var id uuid.UUID
 	err := a.DB.QueryRow(r.Context(), `INSERT INTO clients(owner_id,name,client_type,phone,email,address,notes) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`, user.ID, strings.TrimSpace(input.Name), input.ClientType, input.Phone, input.Email, input.Address, input.Notes).Scan(&id)
 	if err != nil {
@@ -89,6 +93,10 @@ func (a *API) updateClient(w http.ResponseWriter, r *http.Request) {
 	var input clientInput
 	if err := decodeJSON(r, &input); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid client body")
+		return
+	}
+	if input.ClientType != "" && input.ClientType != "individual" && input.ClientType != "company" && input.ClientType != "other" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_CLIENT_TYPE", "clientType is invalid")
 		return
 	}
 	result, err := a.DB.Exec(r.Context(), `UPDATE clients SET name=COALESCE(NULLIF($1,''),name),client_type=COALESCE(NULLIF($2,''),client_type),phone=COALESCE($3,phone),email=COALESCE($4,email),address=COALESCE($5,address),notes=COALESCE($6,notes),updated_at=now() WHERE id=$7 AND owner_id=$8 AND deleted_at IS NULL`, input.Name, input.ClientType, nullableString(input.Phone), nullableString(input.Email), nullableString(input.Address), nullableString(input.Notes), clientID, user.ID)

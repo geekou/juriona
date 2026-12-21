@@ -70,8 +70,16 @@ func (a *API) createCase(w http.ResponseWriter, r *http.Request) {
 	if input.BusinessType == "" {
 		input.BusinessType = "consultation"
 	}
+	if input.BusinessType != "litigation" && input.BusinessType != "consultation" && input.BusinessType != "preservation" && input.BusinessType != "filing" && input.BusinessType != "other" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_BUSINESS_TYPE", "businessType is invalid")
+		return
+	}
 	if input.Stage == "" {
 		input.Stage = "intake"
+	}
+	if input.Stage != "intake" && input.Stage != "preparation" && input.Stage != "trial" && input.Stage != "execution" && input.Stage != "closed" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STAGE", "stage is invalid")
+		return
 	}
 	var id uuid.UUID
 	err := a.DB.QueryRow(r.Context(), `INSERT INTO cases(owner_id,title,cause,business_type,stage,court_name,private_notes) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`, user.ID, strings.TrimSpace(input.Title), input.Cause, input.BusinessType, input.Stage, input.CourtName, input.PrivateNotes).Scan(&id)
@@ -129,13 +137,17 @@ func (a *API) updateCase(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "private notes are only available to the owner")
 		return
 	}
-	if owner {
-		_, err = a.DB.Exec(r.Context(), `UPDATE cases SET title=COALESCE(NULLIF($1,''),title), cause=COALESCE(NULLIF($2,''),cause), business_type=COALESCE(NULLIF($3,''),business_type), stage=COALESCE(NULLIF($4,''),stage), court_name=COALESCE(NULLIF($5,''),court_name), private_notes=CASE WHEN $6 IS NULL THEN private_notes ELSE $6 END, version=version+1, updated_at=now() WHERE id=$7 AND deleted_at IS NULL`, input.Title, input.Cause, input.BusinessType, input.Stage, input.CourtName, nullableString(input.PrivateNotes), caseID)
-	} else {
-		_, err = a.DB.Exec(r.Context(), `UPDATE cases SET title=COALESCE(NULLIF($1,''),title), cause=COALESCE(NULLIF($2,''),cause), business_type=COALESCE(NULLIF($3,''),business_type), stage=COALESCE(NULLIF($4,''),stage), court_name=COALESCE(NULLIF($5,''),court_name), version=version+1, updated_at=now() WHERE id=$6 AND deleted_at IS NULL`, input.Title, input.Cause, input.BusinessType, input.Stage, input.CourtName, caseID)
+	if !owner {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "only the case owner can update case details")
+		return
 	}
+	result, err := a.DB.Exec(r.Context(), `UPDATE cases SET title=COALESCE(NULLIF($1,''),title), cause=COALESCE(NULLIF($2,''),cause), business_type=COALESCE(NULLIF($3,''),business_type), stage=COALESCE(NULLIF($4,''),stage), court_name=COALESCE(NULLIF($5,''),court_name), private_notes=CASE WHEN $6 IS NULL THEN private_notes ELSE $6 END, version=version+1, updated_at=now() WHERE id=$7 AND owner_id=$8 AND deleted_at IS NULL`, input.Title, input.Cause, input.BusinessType, input.Stage, input.CourtName, nullableString(input.PrivateNotes), caseID, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
 	}
 	a.audit(r.Context(), &user.ID, "update", "case", &caseID, map[string]any{"owner": owner})
@@ -346,6 +358,15 @@ func (a *API) createParty(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "only the case owner can update parties")
+		return
+	}
 	if input.ClientID != nil && !a.clientOwnedBy(r, user.ID, *input.ClientID) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "client not found")
 		return
@@ -377,13 +398,26 @@ func (a *API) updateParty(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "only the case owner can update parties")
+		return
+	}
 	if input.ClientID != nil && !a.clientOwnedBy(r, user.ID, *input.ClientID) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "client not found")
 		return
 	}
-	_, err = a.DB.Exec(r.Context(), `UPDATE case_parties SET name=COALESCE(NULLIF($1,''),name),party_role=COALESCE(NULLIF($2,''),party_role),client_id=COALESCE($3,client_id),necessary_fields=CASE WHEN $4::jsonb IS NULL THEN necessary_fields ELSE $4 END,updated_at=now() WHERE id=$5 AND case_id=$6`, input.Name, input.PartyRole, input.ClientID, nullableJSON(input.NecessaryData), partyID, caseID)
+	result, err := a.DB.Exec(r.Context(), `UPDATE case_parties SET name=COALESCE(NULLIF($1,''),name),party_role=COALESCE(NULLIF($2,''),party_role),client_id=COALESCE($3,client_id),necessary_fields=CASE WHEN $4::jsonb IS NULL THEN necessary_fields ELSE $4 END,updated_at=now() WHERE id=$5 AND case_id=$6`, input.Name, input.PartyRole, input.ClientID, nullableJSON(input.NecessaryData), partyID, caseID)
 	if err != nil {
 		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "party not found")
 		return
 	}
 	a.audit(r.Context(), &user.ID, "update", "case_party", &partyID, map[string]any{"case_id": caseID})
