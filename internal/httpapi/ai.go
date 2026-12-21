@@ -25,6 +25,7 @@ type aiSessionInput struct {
 type aiRunInput struct {
 	Message               string   `json:"message"`
 	Thinking              string   `json:"thinking"`
+	AgentMode             string   `json:"agentMode"`
 	ExternalScope         string   `json:"externalScope"`
 	PublicSearchConfirmed bool     `json:"publicSearchConfirmed"`
 	DocumentIDs           []string `json:"documentIds"`
@@ -212,6 +213,13 @@ func (a *API) createAIRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "message is required")
 		return
 	}
+	if input.AgentMode == "" {
+		input.AgentMode = string(agentModeCoordinator)
+	}
+	if !validAgentMode(input.AgentMode) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_AGENT_MODE", "agentMode must be coordinator, chain, parallel, cycle, team, swarm, graph, a2a or workflow")
+		return
+	}
 	var caseID *uuid.UUID
 	err = a.DB.QueryRow(r.Context(), `SELECT case_id FROM ai_sessions WHERE id=$1 AND user_id=$2`, sessionID, user.ID).Scan(&caseID)
 	if err != nil {
@@ -249,7 +257,7 @@ func (a *API) createAIRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	err = tx.QueryRow(r.Context(), `INSERT INTO ai_runs(session_id,user_id,case_id,status,provider,model,access_snapshot,external_scope) VALUES($1,$2,$3,'queued','deepseek',$4,$5,$6) RETURNING id`, sessionID, user.ID, caseID, a.Config.DeepSeekModel, mustJSON(map[string]any{"caseId": caseID, "userId": user.ID, "documents": snapshot}), input.ExternalScope).Scan(&runID)
+	err = tx.QueryRow(r.Context(), `INSERT INTO ai_runs(session_id,user_id,case_id,status,provider,model,access_snapshot,external_scope,agent_mode) VALUES($1,$2,$3,'queued','deepseek',$4,$5,$6,$7) RETURNING id`, sessionID, user.ID, caseID, a.Config.DeepSeekModel, mustJSON(map[string]any{"caseId": caseID, "userId": user.ID, "documents": snapshot, "agentMode": input.AgentMode}), input.ExternalScope, input.AgentMode).Scan(&runID)
 	if err == nil {
 		_, err = tx.Exec(r.Context(), `INSERT INTO ai_messages(run_id,session_id,role,content) VALUES($1,$2,'user',$3)`, runID, sessionID, input.Message)
 	}
@@ -266,7 +274,7 @@ func (a *API) createAIRun(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit(r.Context(), &user.ID, "create", "ai_run", &runID, map[string]any{"session_id": sessionID, "external_scope": input.ExternalScope})
 	go a.runAgentRuntime(context.Background(), runID, sessionID, user, caseID, input, documentFiles)
-	writeJSON(w, http.StatusAccepted, map[string]any{"runId": runID, "status": "queued", "eventsUrl": "/api/v1/ai/runs/" + runID.String() + "/events"})
+	writeJSON(w, http.StatusAccepted, map[string]any{"runId": runID, "status": "queued", "agentMode": input.AgentMode, "eventsUrl": "/api/v1/ai/runs/" + runID.String() + "/events"})
 }
 
 func (a *API) getAIRun(w http.ResponseWriter, r *http.Request) {
@@ -276,16 +284,16 @@ func (a *API) getAIRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := currentUser(r.Context())
-	var status, provider, model string
+	var status, provider, model, agentMode string
 	var caseID *uuid.UUID
 	var createdAt, startedAt, completedAt *time.Time
 	var errorCode, errorMessage *string
-	err = a.DB.QueryRow(r.Context(), `SELECT status,provider,model,case_id,created_at,started_at,completed_at,error_code,error_message FROM ai_runs WHERE id=$1 AND user_id=$2`, runID, user.ID).Scan(&status, &provider, &model, &caseID, &createdAt, &startedAt, &completedAt, &errorCode, &errorMessage)
+	err = a.DB.QueryRow(r.Context(), `SELECT status,provider,model,agent_mode,case_id,created_at,started_at,completed_at,error_code,error_message FROM ai_runs WHERE id=$1 AND user_id=$2`, runID, user.ID).Scan(&status, &provider, &model, &agentMode, &caseID, &createdAt, &startedAt, &completedAt, &errorCode, &errorMessage)
 	if err != nil || (caseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *caseID)) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "AI run not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": runID, "status": status, "provider": provider, "model": model, "caseId": caseID, "createdAt": createdAt, "startedAt": startedAt, "completedAt": completedAt, "errorCode": errorCode, "errorMessage": errorMessage})
+	writeJSON(w, http.StatusOK, map[string]any{"id": runID, "status": status, "provider": provider, "model": model, "agentMode": agentMode, "caseId": caseID, "createdAt": createdAt, "startedAt": startedAt, "completedAt": completedAt, "errorCode": errorCode, "errorMessage": errorMessage})
 }
 
 func (a *API) cancelAIRun(w http.ResponseWriter, r *http.Request) {
@@ -610,7 +618,7 @@ func (a *API) runAgentRuntime(ctx context.Context, runID, sessionID uuid.UUID, u
 			return
 		}
 	}
-	stream, err := a.agentRuntime().run(ctx, user.ID, sessionID.String(), runID.String(), input.Message, input.Thinking, input.ExternalScope, files)
+	stream, err := a.agentRuntime().run(ctx, user.ID, sessionID.String(), runID.String(), input.Message, input.Thinking, input.ExternalScope, input.AgentMode, files)
 	if err != nil {
 		a.finishAIRun(ctx, runID, "AI_RUNTIME_ERROR", err.Error())
 		return

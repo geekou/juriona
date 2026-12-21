@@ -16,11 +16,27 @@ Juriona 的计算结果、法规检索结果和 AI 分析仅供参考，必须�
 - 案件所有者授权逐案协作，协作者不能访问私人备注、独立客户档案、财务或未共享附件；撤权后服务端查询立即失效。
 - 日程、待办、案件文档版本、私人与协作可见性、附件下载权限和审计记录。
 - DeepSeek 默认模型配置与 SSE 运行接口；tRPC-Agent-Go v1.13 Runner 已接入，按账号隔离会话、记忆、MCP ToolSet 和 Skills 文件根目录，运行时会复查案件授权。
+- tRPC-Agent-Go 编排能力已接入 AI Run 的 `agentMode`：`coordinator`、`chain`、`parallel`、`cycle`、`team`、`swarm`、`graph` 和 `workflow`。这些模式共享 Juriona 的 PostgreSQL Session、案件授权、MCP、Skills、SSE 事件和人工确认写入边界。
+- Agent Runtime 使用 tRPC-Agent-Go 的 Memory Tool、自动 Memory Extractor、Planner、AgentTool、Team、Graph 和 sandbox CodeExecutor；记忆写入 `ai_memories`，与 `/me/ai-memories` 使用同一数据源。
+- `agentMode=a2a` 通过可选构建标签接入官方 A2A Agent 适配器。默认离线构建不引入 A2A 协议传递依赖；完整 A2A 部署需要 `go test -tags a2a`/`go build -tags a2a` 所需的 `trpc-a2a-go` 依赖，并通过 `JURIONA_AGENT_A2A_URLS` 配置远程 Agent Card URL。
 - DeepSeek Files、OCR、ASR、文档外发确认、30 天远端文件清理、文档扫描和异步任务状态已实现。
 - 财务流水、财务汇总、账单、账单条目、付款记录及状态重算、法规/资讯/模板读取、诉讼费/保全费/迟延履行利息计算器、AI 写入提案、导出、邮件草稿和管理员备份恢复已实现。
 - 文件扫描会校验大小、SHA-256 和内容 MIME；扫描通过前不能下载、外发、OCR 或作为邮件附件。案件撤销协作后，案件相关列表、AI、转写、外发文件和邮件草稿都会重新检查授权。
 - 密钥管理器支持本地 AES-GCM 开发模式和 Vault Transit 生产模式；生产环境拒绝使用本地密钥模式。管理员可以查询密钥管理器状态并触发 Vault Transit 轮换。
 - OpenAPI 3.0.3：`GET /openapi.yaml`。
+
+### Agent Runtime 模式
+
+`POST /api/v1/ai/sessions/{sessionID}/runs` 支持 `agentMode`：
+
+- `coordinator`：带 SubAgent 委派的默认协调 Agent。
+- `chain`、`parallel`、`cycle`：官方链式、并行和循环编排。
+- `team`、`swarm`：官方 Team 协调与跨轮转交。
+- `graph`：官方 GraphAgent 工作流，默认执行研究再审查。
+- `workflow`：官方 Dynamic Workflow，使用 sandbox Python 编排已注册 SubAgent。
+- `a2a`：官方远程 A2A Agent 适配器，属于可选构建模块。
+
+所有模式共用 Juriona 的 Session、Memory、MCP、Skills、案件授权、SSE 事件和写入提案确认。默认构建覆盖除 A2A 协议传递依赖外的全部模式；需要 A2A 时使用 `go build -tags a2a ./cmd/juriona-api`，并设置 `JURIONA_AGENT_A2A_URLS`。
 
 ## 架构与模块
 

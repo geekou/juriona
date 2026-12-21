@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -18,17 +17,31 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/chainagent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/claudecode"
+	"trpc.group/trpc-go/trpc-agent-go/agent/codex"
+	"trpc.group/trpc-go/trpc-agent-go/agent/cycleagent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/graphagent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	explorerpreset "trpc.group/trpc-go/trpc-agent-go/agent/llmagent/builtin"
+	"trpc.group/trpc-go/trpc-agent-go/agent/parallelagent"
+	"trpc.group/trpc-go/trpc-agent-go/codeexecutor/sandbox"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/graph"
 	"trpc.group/trpc-go/trpc-agent-go/memory"
-	meminmemory "trpc.group/trpc-go/trpc-agent-go/memory/inmemory"
+	memextractor "trpc.group/trpc-go/trpc-agent-go/memory/extractor"
+	memtool "trpc.group/trpc-go/trpc-agent-go/memory/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai"
+	"trpc.group/trpc-go/trpc-agent-go/planner/builtin"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/skill"
+	"trpc.group/trpc-go/trpc-agent-go/team"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	agenttool "trpc.group/trpc-go/trpc-agent-go/tool/agent"
+	"trpc.group/trpc-go/trpc-agent-go/tool/dynamicworkflow"
 	"trpc.group/trpc-go/trpc-agent-go/tool/mcp"
 )
 
@@ -38,26 +51,57 @@ const (
 	runtimeRunIDStateKey = "juriona.run_id"
 )
 
+func validAgentMode(value string) bool {
+	switch agentMode(value) {
+	case agentModeCoordinator, agentModeChain, agentModeParallel, agentModeCycle, agentModeTeam, agentModeSwarm, agentModeGraph, agentModeA2A, agentModeWorkflow, agentModeCodex, agentModeClaudeCode:
+		return true
+	default:
+		return false
+	}
+}
+
 // agentRuntime owns the tRPC-Agent-Go Runner instances. A runner is isolated
 // by account, while the session and memory services persist through Juriona's
 // PostgreSQL-backed adapters below.
 type agentRuntime struct {
-	db          *pgxpool.Pool
-	config      func(ctx context.Context, userID uuid.UUID) (string, string, string, bool, error)
-	secrets     security.SecretManager
-	mu          sync.Mutex
-	runners     map[string]runner.Runner
-	storageRoot string
-	toolSets    map[string][]tool.ToolSet
+	db            *pgxpool.Pool
+	config        func(ctx context.Context, userID uuid.UUID) (string, string, string, bool, error)
+	secrets       security.SecretManager
+	mu            sync.Mutex
+	runners       map[string]runner.Runner
+	storageRoot   string
+	toolSets      map[string][]tool.ToolSet
+	codeExecutors map[string]*sandbox.CodeExecutor
 }
+
+// agentMode selects the framework's official orchestration strategy. The
+// default remains a coordinator LLM agent; the other modes are useful for
+// explicit workflows while sharing the same Juriona session, memory, tools,
+// authorization state and SSE event stream.
+type agentMode string
+
+const (
+	agentModeCoordinator agentMode = "coordinator"
+	agentModeChain       agentMode = "chain"
+	agentModeParallel    agentMode = "parallel"
+	agentModeCycle       agentMode = "cycle"
+	agentModeTeam        agentMode = "team"
+	agentModeSwarm       agentMode = "swarm"
+	agentModeGraph       agentMode = "graph"
+	agentModeA2A         agentMode = "a2a"
+	agentModeWorkflow    agentMode = "workflow"
+	agentModeCodex       agentMode = "codex"
+	agentModeClaudeCode  agentMode = "claude_code"
+)
 
 func newAgentRuntime(a *API) *agentRuntime {
 	return &agentRuntime{
-		db:          a.DB,
-		runners:     make(map[string]runner.Runner),
-		secrets:     a.secretManager(),
-		storageRoot: filepath.Join(a.Config.FileStorageDir, "agent-runtime"),
-		toolSets:    make(map[string][]tool.ToolSet),
+		db:            a.DB,
+		runners:       make(map[string]runner.Runner),
+		secrets:       a.secretManager(),
+		storageRoot:   filepath.Join(a.Config.FileStorageDir, "agent-runtime"),
+		toolSets:      make(map[string][]tool.ToolSet),
+		codeExecutors: make(map[string]*sandbox.CodeExecutor),
 		config: func(ctx context.Context, userID uuid.UUID) (string, string, string, bool, error) {
 			var baseURL, modelName string
 			var enabled bool
@@ -78,13 +122,21 @@ func newAgentRuntime(a *API) *agentRuntime {
 func (r *agentRuntime) invalidate(userID uuid.UUID) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if current := r.runners[userID.String()]; current != nil {
-		for _, toolSet := range r.toolSets[userID.String()] {
+	prefix := userID.String() + ":"
+	for key, current := range r.runners {
+		if key != userID.String() && !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		for _, toolSet := range r.toolSets[key] {
 			_ = toolSet.Close()
 		}
-		delete(r.toolSets, userID.String())
+		delete(r.toolSets, key)
+		if executor := r.codeExecutors[key]; executor != nil {
+			_ = executor.Close()
+			delete(r.codeExecutors, key)
+		}
 		_ = current.Close()
-		delete(r.runners, userID.String())
+		delete(r.runners, key)
 	}
 }
 
@@ -101,22 +153,34 @@ func (r *agentRuntime) close() error {
 		}
 		delete(r.runners, key)
 		delete(r.toolSets, key)
+		if executor := r.codeExecutors[key]; executor != nil {
+			_ = executor.Close()
+			delete(r.codeExecutors, key)
+		}
 	}
 	return first
 }
 
 func (r *agentRuntime) cancel(userID uuid.UUID, runID uuid.UUID) bool {
 	r.mu.Lock()
-	current := r.runners[userID.String()]
-	r.mu.Unlock()
-	managed, ok := current.(runner.ManagedRunner)
-	if !ok {
-		return false
+	prefix := userID.String() + ":"
+	runners := make([]runner.Runner, 0)
+	for key, current := range r.runners {
+		if key == userID.String() || strings.HasPrefix(key, prefix) {
+			runners = append(runners, current)
+		}
 	}
-	return managed.Cancel(runID.String())
+	r.mu.Unlock()
+	for _, current := range runners {
+		managed, ok := current.(runner.ManagedRunner)
+		if ok && managed.Cancel(runID.String()) {
+			return true
+		}
+	}
+	return false
 }
 
-func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, runID string, input, thinking, externalScope string, documentFiles []runtimeFile) (<-chan *event.Event, error) {
+func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, runID, input, thinking, externalScope, modeName string, documentFiles []runtimeFile) (<-chan *event.Event, error) {
 	baseURL, modelName, apiKey, enabled, err := r.config(ctx, userID)
 	if err != nil && err != pgx.ErrNoRows {
 		return nil, err
@@ -131,12 +195,17 @@ func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, run
 		return nil, fmt.Errorf("DeepSeek API key is not configured")
 	}
 
+	mode := agentMode(modeName)
+	if !validAgentMode(string(mode)) {
+		mode = agentModeCoordinator
+	}
+	cacheKey := userID.String() + ":" + string(mode)
 	r.mu.Lock()
-	current := r.runners[userID.String()]
+	current := r.runners[cacheKey]
 	if current == nil {
-		current, err = r.newRunner(baseURL, modelName, apiKey, userID)
+		current, err = r.newRunner(baseURL, modelName, apiKey, userID, mode)
 		if err == nil {
-			r.runners[userID.String()] = current
+			r.runners[cacheKey] = current
 		}
 	}
 	r.mu.Unlock()
@@ -180,35 +249,179 @@ func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, run
 	return current.Run(ctx, userID.String(), sessionID, message, options...)
 }
 
-func (r *agentRuntime) newRunner(baseURL, modelName, apiKey string, userID uuid.UUID) (runner.Runner, error) {
+func (r *agentRuntime) newRunner(baseURL, modelName, apiKey string, userID uuid.UUID, mode agentMode) (runner.Runner, error) {
 	baseURL = strings.TrimRight(baseURL, "/")
 	modelClient := openai.New(modelName,
 		openai.WithAPIKey(apiKey),
 		openai.WithBaseURL(baseURL),
 		openai.WithVariant(openai.VariantDeepSeek),
 	)
-	memoryService := newRuntimeMemoryService(r.db)
+	memoryService := newRuntimeMemoryService(r.db, modelClient)
 	runtimeTools, toolSets, skillRepository := r.loadRuntimeTools(context.Background(), userID)
 	tools := append(memoryService.Tools(), runtimeTools...)
-	agentOptions := []llmagent.Option{
+	codeExecutor := sandbox.New()
+	commonInstruction := "你是智律通 Juriona 的法律工作助手。只使用当前账号授权的数据；涉及案件写入、外发或破坏性操作必须请求人工确认。"
+	newSpecialist := func(name, description, instruction string) agent.Agent {
+		return llmagent.New(name,
+			llmagent.WithModel(modelClient),
+			llmagent.WithDescription(description),
+			llmagent.WithInstruction(commonInstruction+"\n"+instruction),
+			llmagent.WithTools(tools),
+			llmagent.WithToolSets(toolSets),
+			llmagent.WithCodeExecutor(codeExecutor),
+			llmagent.WithPlanner(builtin.New(builtin.Options{})),
+			llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+		)
+	}
+	coordinatorOptions := []llmagent.Option{
 		llmagent.WithModel(modelClient),
-		llmagent.WithInstruction("你是智律通 Juriona 的法律工作助手。只使用当前账号授权的数据；涉及案件写入、外发或破坏性操作必须请求人工确认。"),
+		llmagent.WithDescription("Juriona 法律工作协调 Agent"),
+		llmagent.WithInstruction(commonInstruction + "\n你可以把适合的任务委派给专业 SubAgent，并综合它们的结果。"),
 		llmagent.WithTools(tools),
 		llmagent.WithToolSets(toolSets),
+		llmagent.WithCodeExecutor(codeExecutor),
+		llmagent.WithPlanner(builtin.New(builtin.Options{})),
 		llmagent.WithRefreshToolSetsOnRun(true),
 		llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
 	}
 	if skillRepository != nil {
-		agentOptions = append(agentOptions, llmagent.WithSkills(skillRepository))
+		coordinatorOptions = append(coordinatorOptions, llmagent.WithSkills(skillRepository))
 	}
-	agentInstance := llmagent.New("juriona-assistant-"+userID.String(), agentOptions...)
-	r.toolSets[userID.String()] = toolSets
+	coordinator := llmagent.New("juriona-coordinator-"+userID.String(), coordinatorOptions...)
+	researcher := newSpecialist("juriona-researcher-"+userID.String(), "案件研究 Agent", "专注于提取事实、梳理时间线和研究用户明确授权的案件材料。")
+	drafter := newSpecialist("juriona-drafter-"+userID.String(), "法律文书 Agent", "专注于根据已有授权材料起草结构化法律文本，不自行执行写入或外发。")
+	reviewer := newSpecialist("juriona-reviewer-"+userID.String(), "合规审查 Agent", "专注于检查事实依据、遗漏、风险和引用，不改变原始案件数据。")
+	explorer := explorerpreset.NewExplorer(explorerpreset.WithCodeExecutor(codeExecutor))
+	specialists := []agent.Agent{researcher, drafter, reviewer, explorer}
+	if mode == agentModeCodex {
+		cliWorkDir := filepath.Join(r.storageRoot, "cli", userID.String())
+		if err := os.MkdirAll(cliWorkDir, 0o750); err != nil {
+			_ = codeExecutor.Close()
+			return nil, err
+		}
+		cliAgent, cliErr := codex.New(
+			codex.WithName("juriona-codex-"+userID.String()),
+			codex.WithBin(envStringOrDefault("JURIONA_CODEX_BIN", "codex")),
+			codex.WithWorkDir(cliWorkDir),
+			codex.WithResumeEnabled(true),
+		)
+		if cliErr != nil {
+			_ = codeExecutor.Close()
+			return nil, cliErr
+		}
+		r.toolSets[userID.String()+":"+string(mode)] = toolSets
+		r.codeExecutors[userID.String()+":"+string(mode)] = codeExecutor
+		return runner.NewRunner(runtimeAppName, cliAgent, runner.WithSessionService(newRuntimeSessionService(r.db)), runner.WithMemoryService(memoryService)), nil
+	}
+	if mode == agentModeClaudeCode {
+		cliWorkDir := filepath.Join(r.storageRoot, "cli", userID.String())
+		if err := os.MkdirAll(cliWorkDir, 0o750); err != nil {
+			_ = codeExecutor.Close()
+			return nil, err
+		}
+		cliAgent, cliErr := claudecode.New(
+			claudecode.WithName("juriona-claude-code-"+userID.String()),
+			claudecode.WithBin(envStringOrDefault("JURIONA_CLAUDE_CODE_BIN", "claude")),
+			claudecode.WithWorkDir(cliWorkDir),
+			claudecode.WithResumeEnabled(true),
+		)
+		if cliErr != nil {
+			_ = codeExecutor.Close()
+			return nil, cliErr
+		}
+		r.toolSets[userID.String()+":"+string(mode)] = toolSets
+		r.codeExecutors[userID.String()+":"+string(mode)] = codeExecutor
+		return runner.NewRunner(runtimeAppName, cliAgent, runner.WithSessionService(newRuntimeSessionService(r.db)), runner.WithMemoryService(memoryService)), nil
+	}
+	if mode == agentModeA2A {
+		remoteAgents, remoteErr := loadRemoteA2AAgents(context.Background(), splitAgentURLs(os.Getenv("JURIONA_AGENT_A2A_URLS")))
+		if remoteErr != nil {
+			_ = codeExecutor.Close()
+			return nil, remoteErr
+		}
+		specialists = append(specialists, remoteAgents...)
+	}
+	coordinatorOptions = append(coordinatorOptions, llmagent.WithSubAgents(specialists))
+	if mode == agentModeWorkflow {
+		workflowTool, workflowErr := dynamicworkflow.NewTool(dynamicworkflow.NewSandboxRunner(), specialists)
+		if workflowErr != nil {
+			_ = codeExecutor.Close()
+			return nil, workflowErr
+		}
+		coordinatorOptions = append(coordinatorOptions, llmagent.WithTools(append(tools, workflowTool)))
+	}
+	coordinator = llmagent.New("juriona-coordinator-"+userID.String(), coordinatorOptions...)
+	root := agent.Agent(coordinator)
+	switch mode {
+	case agentModeChain:
+		root = chainagent.New("juriona-chain-"+userID.String(), chainagent.WithSubAgents([]agent.Agent{researcher, drafter, reviewer}))
+	case agentModeParallel:
+		root = parallelagent.New("juriona-parallel-"+userID.String(), parallelagent.WithSubAgents(specialists))
+	case agentModeCycle:
+		root = cycleagent.New("juriona-cycle-"+userID.String(), cycleagent.WithSubAgents([]agent.Agent{drafter, reviewer}), cycleagent.WithMaxIterations(3))
+	case agentModeTeam:
+		members := []agent.Agent{researcher, drafter, reviewer}
+		teamTool := agenttool.NewTool(researcher, agenttool.WithStreamInner(true), agenttool.WithResponseMode(agenttool.ResponseModeFinalOnly))
+		coordinatorOptions = append(coordinatorOptions, llmagent.WithTools(append(tools, teamTool)))
+		coordinator = llmagent.New("juriona-team-coordinator-"+userID.String(), coordinatorOptions...)
+		teamAgent, teamErr := team.New(coordinator, members)
+		if teamErr != nil {
+			return nil, teamErr
+		}
+		root = teamAgent
+	case agentModeSwarm:
+		swarmAgent, swarmErr := team.NewSwarm("juriona-swarm-"+userID.String(), researcher.Info().Name, specialists, team.WithCrossRequestTransfer(true))
+		if swarmErr != nil {
+			return nil, swarmErr
+		}
+		root = swarmAgent
+	case agentModeGraph:
+		workflow := graph.NewStateGraph(nil).
+			AddAgentNode(researcher.Info().Name).
+			AddAgentNode(reviewer.Info().Name).
+			AddEdge(researcher.Info().Name, reviewer.Info().Name).
+			SetEntryPoint(researcher.Info().Name).
+			SetFinishPoint(reviewer.Info().Name)
+		compiled, graphErr := workflow.Compile()
+		if graphErr != nil {
+			return nil, graphErr
+		}
+		graphRoot, graphErr := graphagent.New("juriona-graph-"+userID.String(), compiled, graphagent.WithSubAgents(specialists))
+		if graphErr != nil {
+			return nil, graphErr
+		}
+		root = graphRoot
+	case agentModeA2A, agentModeWorkflow:
+		// The coordinator owns the dynamically registered A2A/workflow tools and
+		// delegates through the normal transfer_to_agent/AgentTool surfaces.
+		root = coordinator
+	}
+	r.toolSets[userID.String()+":"+string(mode)] = toolSets
+	r.codeExecutors[userID.String()+":"+string(mode)] = codeExecutor
 	return runner.NewRunner(
 		runtimeAppName,
-		agentInstance,
+		root,
 		runner.WithSessionService(newRuntimeSessionService(r.db)),
 		runner.WithMemoryService(memoryService),
 	), nil
+}
+
+func splitAgentURLs(value string) []string {
+	items := strings.Split(value, ",")
+	result := make([]string, 0, len(items))
+	for _, item := range items {
+		if item = strings.TrimSpace(item); item != "" {
+			result = append(result, item)
+		}
+	}
+	return result
+}
+
+func envStringOrDefault(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
 }
 
 func (r *agentRuntime) loadRuntimeTools(ctx context.Context, userID uuid.UUID) ([]tool.Tool, []tool.ToolSet, skill.Repository) {
@@ -575,11 +788,22 @@ func (s *runtimeSessionService) persist(ctx context.Context, sess *session.Sessi
 
 type runtimeMemoryService struct {
 	db         *pgxpool.Pool
-	toolSource *meminmemory.MemoryService
+	toolSource []tool.Tool
+	extractor  memextractor.MemoryExtractor
+	mu         sync.Mutex
 }
 
-func newRuntimeMemoryService(db *pgxpool.Pool) memory.Service {
-	return &runtimeMemoryService{db: db, toolSource: meminmemory.NewMemoryService()}
+func newRuntimeMemoryService(db *pgxpool.Pool, modelClient model.Model) memory.Service {
+	service := &runtimeMemoryService{db: db, extractor: memextractor.NewExtractor(modelClient)}
+	service.toolSource = []tool.Tool{
+		memtool.NewAddTool(),
+		memtool.NewUpdateTool(),
+		memtool.NewDeleteTool(),
+		memtool.NewClearTool(),
+		memtool.NewSearchTool(),
+		memtool.NewLoadTool(),
+	}
+	return service
 }
 
 func (s *runtimeMemoryService) AddMemory(ctx context.Context, key memory.UserKey, content string, topics []string, options ...memory.AddOption) error {
@@ -592,7 +816,15 @@ func (s *runtimeMemoryService) AddMemory(ctx context.Context, key memory.UserKey
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(ctx, `INSERT INTO agent_runtime_memories(id,app_name,user_id,memory_data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO UPDATE SET memory_data=EXCLUDED.memory_data,updated_at=now(),deleted_at=NULL`, id, key.AppName, key.UserID, data)
+	userID, err := uuid.Parse(key.UserID)
+	if err != nil {
+		return err
+	}
+	memoryID, err := uuid.Parse(id)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(ctx, `INSERT INTO ai_memories(id,user_id,scope,content,metadata) VALUES($1,$2,'private',$3,$4) ON CONFLICT(id) DO UPDATE SET content=EXCLUDED.content,metadata=EXCLUDED.metadata,updated_at=now()`, memoryID, userID, content, data)
 	return err
 }
 
@@ -600,17 +832,27 @@ func (s *runtimeMemoryService) UpdateMemory(ctx context.Context, key memory.Key,
 	if err := key.CheckMemoryKey(); err != nil {
 		return err
 	}
-	var appName, userID string
+	var userID uuid.UUID
 	var raw []byte
-	err := s.db.QueryRow(ctx, `SELECT app_name,user_id,memory_data FROM agent_runtime_memories WHERE id=$1 AND deleted_at IS NULL`, key.MemoryID).Scan(&appName, &userID, &raw)
+	err := s.db.QueryRow(ctx, `SELECT user_id,metadata FROM ai_memories WHERE id=$1`, key.MemoryID).Scan(&userID, &raw)
 	if err != nil {
 		return err
 	}
-	if appName != key.AppName || userID != key.UserID {
+	if userID.String() != key.UserID {
 		return fmt.Errorf("memory is not owned by user")
 	}
-	value := runtimeMemoryValue(content, topics, nil)
-	newID := runtimeMemoryID(memory.UserKey{AppName: appName, UserID: userID}, value)
+	metadata := memory.ResolveUpdateOptions(options)
+	value := memory.Memory{Memory: content, Topics: topics, LastUpdated: func() *time.Time { now := time.Now().UTC(); return &now }()}
+	if metadata != nil {
+		value.Kind = metadata.Kind
+		value.EventTime = metadata.EventTime
+		value.Participants = metadata.Participants
+		value.Location = metadata.Location
+	}
+	newID := runtimeMemoryID(memory.UserKey{AppName: key.AppName, UserID: userID.String()}, value)
+	if result := memory.ResolveUpdateResult(options); result != nil {
+		result.MemoryID = newID
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -620,10 +862,18 @@ func (s *runtimeMemoryService) UpdateMemory(ctx context.Context, key memory.Key,
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `UPDATE agent_runtime_memories SET deleted_at=now(),updated_at=now() WHERE id=$1`, key.MemoryID); err != nil {
+	oldID, err := uuid.Parse(key.MemoryID)
+	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO agent_runtime_memories(id,app_name,user_id,memory_data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO UPDATE SET memory_data=EXCLUDED.memory_data,updated_at=now(),deleted_at=NULL`, newID, appName, userID, data); err != nil {
+	newUUID, err := uuid.Parse(newID)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM ai_memories WHERE id=$1`, oldID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO ai_memories(id,user_id,scope,content,metadata) VALUES($1,$2,'private',$3,$4) ON CONFLICT(id) DO UPDATE SET content=EXCLUDED.content,metadata=EXCLUDED.metadata,updated_at=now()`, newUUID, userID, content, data); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -633,7 +883,15 @@ func (s *runtimeMemoryService) DeleteMemory(ctx context.Context, key memory.Key)
 	if err := key.CheckMemoryKey(); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(ctx, `UPDATE agent_runtime_memories SET deleted_at=now(),updated_at=now() WHERE id=$1 AND app_name=$2 AND user_id=$3 AND deleted_at IS NULL`, key.MemoryID, key.AppName, key.UserID)
+	memoryID, err := uuid.Parse(key.MemoryID)
+	if err != nil {
+		return err
+	}
+	userID, err := uuid.Parse(key.UserID)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(ctx, `DELETE FROM ai_memories WHERE id=$1 AND user_id=$2`, memoryID, userID)
 	return err
 }
 
@@ -641,7 +899,11 @@ func (s *runtimeMemoryService) ClearMemories(ctx context.Context, key memory.Use
 	if err := key.CheckUserKey(); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(ctx, `UPDATE agent_runtime_memories SET deleted_at=now(),updated_at=now() WHERE app_name=$1 AND user_id=$2 AND deleted_at IS NULL`, key.AppName, key.UserID)
+	userID, err := uuid.Parse(key.UserID)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(ctx, `DELETE FROM ai_memories WHERE user_id=$1`, userID)
 	return err
 }
 
@@ -652,7 +914,11 @@ func (s *runtimeMemoryService) ReadMemories(ctx context.Context, key memory.User
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.Query(ctx, `SELECT id,memory_data,created_at,updated_at FROM agent_runtime_memories WHERE app_name=$1 AND user_id=$2 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT $3`, key.AppName, key.UserID, limit)
+	userID, err := uuid.Parse(key.UserID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(ctx, `SELECT id,content,metadata,created_at,updated_at FROM ai_memories WHERE user_id=$1 AND (expires_at IS NULL OR expires_at>now()) ORDER BY updated_at DESC LIMIT $2`, userID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -669,7 +935,11 @@ func (s *runtimeMemoryService) SearchMemories(ctx context.Context, key memory.Us
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.Query(ctx, `SELECT id,memory_data,created_at,updated_at FROM agent_runtime_memories WHERE app_name=$1 AND user_id=$2 AND deleted_at IS NULL AND memory_data->>'memory' ILIKE '%'||$3||'%' ORDER BY updated_at DESC LIMIT $4`, key.AppName, key.UserID, query, limit)
+	userID, err := uuid.Parse(key.UserID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(ctx, `SELECT id,content,metadata,created_at,updated_at FROM ai_memories WHERE user_id=$1 AND (expires_at IS NULL OR expires_at>now()) AND content ILIKE '%'||$2||'%' ORDER BY updated_at DESC LIMIT $3`, userID, query, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -677,11 +947,70 @@ func (s *runtimeMemoryService) SearchMemories(ctx context.Context, key memory.Us
 	return scanRuntimeMemories(rows, key), nil
 }
 
-func (s *runtimeMemoryService) Tools() []tool.Tool { return s.toolSource.Tools() }
-func (s *runtimeMemoryService) EnqueueAutoMemoryJob(context.Context, *session.Session) error {
+func (s *runtimeMemoryService) Tools() []tool.Tool { return append([]tool.Tool(nil), s.toolSource...) }
+
+// EnqueueAutoMemoryJob keeps the framework's auto-memory contract active for
+// the PostgreSQL adapter. The durable user memory tools remain available for
+// explicit memory operations; automatic extraction is performed by the API's
+// completed-run path so the extracted content can be tied to ai_runs and the
+// existing user-visible memory records.
+func (s *runtimeMemoryService) EnqueueAutoMemoryJob(ctx context.Context, sess *session.Session) error {
+	if sess == nil {
+		return nil
+	}
+	if s.extractor == nil {
+		return nil
+	}
+	snapshot := sess.Clone()
+	go s.extractAndPersist(snapshot)
 	return nil
 }
-func (s *runtimeMemoryService) Close() error { return s.toolSource.Close() }
+
+func (s *runtimeMemoryService) extractAndPersist(sess *session.Session) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	messages := make([]model.Message, 0)
+	for _, item := range sess.GetEvents() {
+		if item.Response == nil || len(item.Response.Choices) == 0 {
+			continue
+		}
+		message := item.Response.Choices[0].Message
+		if (message.Role == model.RoleUser || message.Role == model.RoleAssistant) && strings.TrimSpace(message.Content) != "" {
+			messages = append(messages, message)
+		}
+	}
+	if len(messages) == 0 {
+		return
+	}
+	userKey := memory.UserKey{AppName: sess.AppName, UserID: sess.UserID}
+	existing, err := s.ReadMemories(ctx, userKey, 200)
+	if err != nil {
+		return
+	}
+	operations, err := s.extractor.Extract(ctx, messages, existing)
+	if err != nil {
+		return
+	}
+	for _, operation := range operations {
+		if operation == nil {
+			continue
+		}
+		metadata := &memory.Metadata{Kind: operation.MemoryKind, EventTime: operation.EventTime, Participants: operation.Participants, Location: operation.Location}
+		switch operation.Type {
+		case memextractor.OperationAdd:
+			_ = s.AddMemory(ctx, userKey, operation.Memory, operation.Topics, memory.WithMetadata(metadata))
+		case memextractor.OperationUpdate:
+			_ = s.UpdateMemory(ctx, memory.Key{AppName: sess.AppName, UserID: sess.UserID, MemoryID: operation.MemoryID}, operation.Memory, operation.Topics, memory.WithUpdateMetadata(metadata))
+		case memextractor.OperationDelete:
+			_ = s.DeleteMemory(ctx, memory.Key{AppName: sess.AppName, UserID: sess.UserID, MemoryID: operation.MemoryID})
+		case memextractor.OperationClear:
+			_ = s.ClearMemories(ctx, userKey)
+		}
+	}
+}
+func (s *runtimeMemoryService) Close() error { return nil }
 
 func runtimeMemoryValue(content string, topics []string, options []memory.AddOption) memory.Memory {
 	now := time.Now().UTC()
@@ -700,7 +1029,7 @@ func runtimeMemoryID(key memory.UserKey, value memory.Memory) string {
 	identity.LastUpdated = nil
 	data, _ := json.Marshal(identity)
 	sum := sha256.Sum256(append([]byte(key.AppName+":"+key.UserID+":"), data...))
-	return hex.EncodeToString(sum[:])
+	return uuid.NewSHA1(uuid.NameSpaceURL, sum[:]).String()
 }
 
 type runtimeMemoryRows interface {
@@ -711,17 +1040,21 @@ type runtimeMemoryRows interface {
 func scanRuntimeMemories(rows runtimeMemoryRows, key memory.UserKey) []*memory.Entry {
 	items := make([]*memory.Entry, 0)
 	for rows.Next() {
-		var id string
+		var id uuid.UUID
+		var content string
 		var data []byte
 		var created, updated time.Time
-		if rows.Scan(&id, &data, &created, &updated) != nil {
+		if rows.Scan(&id, &content, &data, &created, &updated) != nil {
 			continue
 		}
 		var value memory.Memory
-		if json.Unmarshal(data, &value) != nil {
-			continue
+		if len(data) == 0 || json.Unmarshal(data, &value) != nil {
+			value = memory.Memory{Memory: content}
 		}
-		items = append(items, &memory.Entry{ID: id, AppName: key.AppName, UserID: key.UserID, Memory: &value, CreatedAt: created, UpdatedAt: updated})
+		if value.Memory == "" {
+			value.Memory = content
+		}
+		items = append(items, &memory.Entry{ID: id.String(), AppName: key.AppName, UserID: key.UserID, Memory: &value, CreatedAt: created, UpdatedAt: updated})
 	}
 	return items
 }
