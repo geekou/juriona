@@ -1,6 +1,6 @@
 # 智律通 Juriona
 
-> **v0.1.0-alpha**：开源早期版本。真实 DeepSeek、邮箱和 Vault Transit 供应商联调尚未完成。
+> **v0.2.0**：完成后端并发、安全、后台任务和 tRPC-Agent-Go Runtime 第二版集成。真实 DeepSeek、邮箱和 Vault Transit 供应商联调仍需部署环境验证。
 
 Juriona 是面向律师办案场景的 Go 模块化单体后端，为 Flutter 客户端提供版本化 REST API、SSE 和异步任务接口。
 

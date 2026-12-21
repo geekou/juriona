@@ -1,0 +1,94 @@
+# Changelog
+
+## v0.2.0 - 2026-12-21
+
+### Agent Runtime
+
+- Embedded the official `trpc-agent-go v1.13.0` orchestration capabilities into Juriona AI Runs.
+- Added `agentMode` support for:
+  - `coordinator`
+  - `chain`
+  - `parallel`
+  - `cycle`
+  - `team`
+  - `swarm`
+  - `graph`
+  - `workflow`
+  - `a2a` optional build mode
+  - `codex`
+  - `claude_code`
+- Added AgentTool delegation, Team coordination, Swarm handoff, GraphAgent workflows, Dynamic Workflow sandbox execution, Planner, Explorer preset, and sandbox CodeExecutor integration.
+- Added PostgreSQL backed tRPC Agent sessions and memories.
+- Connected official Memory Tools to Juriona's `ai_memories` table:
+  - `memory_add`
+  - `memory_update`
+  - `memory_delete`
+  - `memory_clear`
+  - `memory_search`
+  - `memory_load`
+- Added automatic memory extraction using the official memory extractor and persisted extracted memories in the same user-visible memory store.
+- Persisted `agent_mode` on `ai_runs` and exposed it in AI Run responses.
+- Added optional A2A adapter build files. Default builds remain offline-compatible; A2A builds require the additional `trpc-a2a-go` dependency and `-tags a2a`.
+
+### Authorization and data access
+
+- Restricted case detail updates to case owners.
+- Restricted matter and party updates to case owners.
+- Rechecked soft-deleted case status in collaboration access queries.
+- Rechecked document, attachment, OCR, transcription, mail draft, and external-file access after collaboration revocation.
+- Added document storage-root path validation to prevent `../` path escapes.
+- Added legal article ownership validation so an article must belong to the selected legal document.
+- Added duplicate legal-link conflict responses.
+- Added client type, case business type, case stage, planner, date, visibility, and status validation.
+
+### AI, documents, and transcription
+
+- Removed the legacy duplicate DeepSeek streaming execution path in favor of the unified Agent Runtime.
+- Added AI Base URL validation for HTTPS, localhost, loopback, private, link-local, unspecified, and multicast addresses.
+- Made AI Run cancellation return the actual persisted final status.
+- Added document OCR idempotency for active jobs.
+- Added safe storage path checks for documents, OCR, ASR, exports, and mail attachments.
+- Made transcription saving write to case matters using a durable transcription link.
+- Added transaction handling for saving transcription text to events and case matters.
+- Added migration `00010_api_integrity_fixes.sql`.
+- Added migration `00011_transcription_case_links.sql`.
+
+### Background jobs and concurrency
+
+- Added job lease tokens and heartbeat renewal.
+- Prevented expired workers from overwriting results produced by a newer worker.
+- Added a default worker concurrency limit of four jobs.
+- Improved job claim error handling and timeout finalization.
+- Added export type and filter validation for date and case status filters.
+- Updated export failures and removed incomplete export files.
+- Stopped exposing internal server file paths in export responses.
+- Added backup root containment checks to prevent attachment and backup directory recursion.
+- Added backup archive link rejection and restore artifact validation improvements.
+- Added last-administrator protection with transactional locking.
+
+### Mail and external side effects
+
+- Added mail draft `sending`, `sent_unknown`, and send-token state handling.
+- Prevented concurrent sends for the same draft.
+- Added a manual `resolve-sent` route for cases where SMTP accepted the message but local status persistence failed.
+- Revalidated document ownership, case access, scan status, download permission, deletion status, and storage paths before sending draft attachments.
+- Added SMTP connection and operation timeouts.
+- Moved the mail confirmation check before credential loading for direct mail sends.
+
+### Billing and calculators
+
+- Preserved bill row locking for item and payment mutations.
+- Rejected voiding a paid bill.
+- Added calculator amount bounds to prevent integer overflow.
+- Added client type validation for client creation and updates.
+
+### Verification
+
+- `go test ./...` passes.
+- `go vet ./...` passes.
+- `git diff --check` passes.
+- Real PostgreSQL, SMTP, IMAP, DeepSeek, Vault, Docker Compose, and `-tags a2a` integration require the corresponding deployment services and dependencies.
+
+## v0.1.0-alpha
+
+- Initial Juriona backend release.
