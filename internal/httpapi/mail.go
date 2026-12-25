@@ -2,20 +2,17 @@ package httpapi
 
 import (
 	"bytes"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"mime"
 	"net"
 	"net/http"
 	stdmail "net/mail"
-	"net/smtp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
+
 	"github.com/emersion/go-message/mail"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -119,13 +116,36 @@ func (a *API) mailCredentials(r *http.Request) (string, string, string, string, 
 	return email, imapHost + ":" + strconv.Itoa(imapPort), smtpHost + ":" + strconv.Itoa(smtpPort), code, nil
 }
 
+// NetEase advertises RFC 2971 ID after authentication. Check the current
+// capabilities before EXAMINE; the greeting alone may not advertise ID.
+func selectReadOnlyInbox(client *inboxClient, addr string) (*imap.SelectData, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if isNetEaseIMAP(host) {
+		caps, err := client.Capability().Wait()
+		if err != nil {
+			return nil, err
+		}
+		if caps.Has(imap.CapID) {
+			client.wire.expectID.Store(true)
+			if _, err := client.ID(&imap.IDData{Name: "Juriona", Vendor: "Juriona", SupportURL: "https://github.com/geekou/juriona"}).Wait(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	client.wire.passThrough.Store(true)
+	return client.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+}
+
 func (a *API) listMailMessages(w http.ResponseWriter, r *http.Request) {
 	email, imapAddr, _, code, err := a.mailCredentials(r)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "MAIL_NOT_CONFIGURED", "mail profile is not configured")
 		return
 	}
-	client, err := imapclient.DialTLS(imapAddr, &imapclient.Options{Dialer: &net.Dialer{Timeout: 5 * time.Second}})
+	client, err := dialMailInbox(imapAddr)
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "MAIL_UNAVAILABLE", "failed to connect to IMAP")
 		return
@@ -135,7 +155,7 @@ func (a *API) listMailMessages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadGateway, "MAIL_AUTH_FAILED", "mail authorization failed")
 		return
 	}
-	selected, err := client.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+	selected, err := selectReadOnlyInbox(client, imapAddr)
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "MAIL_INBOX_FAILED", "failed to open inbox")
 		return
@@ -174,7 +194,7 @@ func (a *API) getMailMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "MAIL_NOT_CONFIGURED", "mail profile is not configured")
 		return
 	}
-	client, err := imapclient.DialTLS(imapAddr, &imapclient.Options{Dialer: &net.Dialer{Timeout: 5 * time.Second}})
+	client, err := dialMailInbox(imapAddr)
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "MAIL_UNAVAILABLE", "failed to connect to IMAP")
 		return
@@ -184,7 +204,7 @@ func (a *API) getMailMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadGateway, "MAIL_AUTH_FAILED", "mail authorization failed")
 		return
 	}
-	if _, err := client.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+	if _, err := selectReadOnlyInbox(client, imapAddr); err != nil {
 		writeError(w, r, http.StatusBadGateway, "MAIL_INBOX_FAILED", "failed to open inbox")
 		return
 	}
@@ -247,55 +267,21 @@ func (a *API) sendMailMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	recipients := append(append([]string{}, input.To...), input.Cc...)
-	auth := smtp.PlainAuth("", email, code, strings.Split(smtpAddr, ":")[0])
+
 	ccHeader := ""
 	if len(input.Cc) > 0 {
 		ccHeader = "Cc: " + strings.Join(input.Cc, ", ") + "\r\n"
 	}
-	raw := []byte("From: " + email + "\r\nTo: " + strings.Join(input.To, ", ") + "\r\n" + ccHeader + "Subject: " + mime.QEncoding.Encode("UTF-8", input.Subject) + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + input.Body + "\r\n")
-	host := strings.Split(smtpAddr, ":")[0]
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 8 * time.Second}, "tcp", smtpAddr, &tls.Config{ServerName: host})
-	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "MAIL_SMTP_UNAVAILABLE", "failed to connect to SMTP")
+	raw := []byte("From: " + email + "\r\nTo: " + strings.Join(input.To, ", ") + "\r\n" + ccHeader + "Subject: " + mime.QEncoding.Encode("UTF-8", input.Subject) + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + mailCRLF(input.Body) + "\r\n")
+	lim := a.mailLimits()
+	if int64(len(raw)) > lim.message {
+		lim.writeError(w, r, errMailMessageTooLarge)
 		return
 	}
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	client, err := smtp.NewClient(conn, host)
-	if err != nil {
-		conn.Close()
-		writeError(w, r, http.StatusBadGateway, "MAIL_SMTP_UNAVAILABLE", "failed to create SMTP client")
+	if err := deliverSMTP(email, smtpAddr, code, recipients, raw); err != nil {
+		writeDeliveryError(w, r, err)
 		return
 	}
-	defer client.Close()
-	if err := client.Auth(auth); err != nil {
-		writeError(w, r, http.StatusBadGateway, "MAIL_AUTH_FAILED", "mail authorization failed")
-		return
-	}
-	if err := client.Mail(email); err != nil {
-		writeError(w, r, http.StatusBadGateway, "MAIL_SEND_FAILED", "failed to set sender")
-		return
-	}
-	for _, recipient := range recipients {
-		if err := client.Rcpt(recipient); err != nil {
-			writeError(w, r, http.StatusBadGateway, "MAIL_SEND_FAILED", "failed to set recipient")
-			return
-		}
-	}
-	writer, err := client.Data()
-	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "MAIL_SEND_FAILED", "failed to open message body")
-		return
-	}
-	if _, err := writer.Write(raw); err != nil {
-		writer.Close()
-		writeError(w, r, http.StatusBadGateway, "MAIL_SEND_FAILED", "failed to write message")
-		return
-	}
-	if err := writer.Close(); err != nil {
-		writeError(w, r, http.StatusBadGateway, "MAIL_SEND_FAILED", "mail delivery status is unknown")
-		return
-	}
-	_ = client.Quit()
 	a.audit(r.Context(), &user.ID, "send", "mail", &user.ID, map[string]any{"recipient_count": len(recipients), "subject": input.Subject})
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "submitted", "from": email, "to": input.To})
 }

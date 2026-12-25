@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Limit combined draft attachments (20 MiB) and complete encoded messages (28 MiB) separately. Report HTTP 413 with distinct codes for attachment, message and SMTP provider limits. Serialize concurrent additions and preserve drafts on a size rejection.
+
+- Check post-login IMAP capabilities and identify Juriona on supported NetEase servers before opening the inbox read-only for message lists and details.
+
 ## v0.3.0 - 2026-12-25
 
 ### Account settings

@@ -9,29 +9,36 @@ import (
 	"time"
 )
 
+const (
+	DefaultMailAttachmentBytes int64 = 20 << 20
+	DefaultMailMessageBytes    int64 = 28 << 20
+)
+
 // Config contains runtime configuration. Secrets are passed through the
 // environment in development and should be injected by a secret manager in
 // production.
 type Config struct {
-	HTTPAddr          string
-	DatabaseURL       string
-	FileStorageDir    string
-	BackupDir         string
-	OpenAPIDocURL     string
-	AccessTokenTTL    time.Duration
-	RefreshTokenTTL   time.Duration
-	InvitationTTL     time.Duration
-	MaxUploadBytes    int64
-	CORSOrigins       []string
-	DeepSeekBaseURL   string
-	DeepSeekModel     string
-	EncryptionKey     string
-	SecretManagerMode string
-	VaultAddress      string
-	VaultToken        string
-	VaultTransitKey   string
-	VaultNamespace    string
-	Environment       string
+	HTTPAddr               string
+	DatabaseURL            string
+	FileStorageDir         string
+	BackupDir              string
+	OpenAPIDocURL          string
+	AccessTokenTTL         time.Duration
+	RefreshTokenTTL        time.Duration
+	InvitationTTL          time.Duration
+	MaxUploadBytes         int64
+	MaxMailAttachmentBytes int64
+	MaxMailMessageBytes    int64
+	CORSOrigins            []string
+	DeepSeekBaseURL        string
+	DeepSeekModel          string
+	EncryptionKey          string
+	SecretManagerMode      string
+	VaultAddress           string
+	VaultToken             string
+	VaultTransitKey        string
+	VaultNamespace         string
+	Environment            string
 }
 
 func Load() (Config, error) {
@@ -49,6 +56,14 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	attachmentLimit, err := envInt64("JURIONA_MAX_MAIL_ATTACHMENT_BYTES", DefaultMailAttachmentBytes)
+	if err != nil {
+		return Config{}, err
+	}
+	messageLimit, err := envInt64("JURIONA_MAX_MAIL_MESSAGE_BYTES", DefaultMailMessageBytes)
+	if err != nil {
+		return Config{}, err
+	}
 	accessTTL, err := envDuration("JURIONA_ACCESS_TOKEN_TTL", 15*time.Minute)
 	if err != nil {
 		return Config{}, err
@@ -63,25 +78,27 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		HTTPAddr:          envString("JURIONA_HTTP_ADDR", ":9852"),
-		DatabaseURL:       databaseURL,
-		FileStorageDir:    envString("JURIONA_FILE_STORAGE_DIR", "./data/files"),
-		BackupDir:         envString("JURIONA_BACKUP_DIR", "./data/backups"),
-		OpenAPIDocURL:     envString("JURIONA_OPENAPI_DOC_URL", "/openapi.yaml"),
-		AccessTokenTTL:    accessTTL,
-		RefreshTokenTTL:   refreshTTL,
-		InvitationTTL:     invitationTTL,
-		MaxUploadBytes:    maxUploadBytes,
-		CORSOrigins:       splitCSV(envString("JURIONA_CORS_ORIGINS", "*")),
-		DeepSeekBaseURL:   envString("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
-		DeepSeekModel:     envString("DEEPSEEK_MODEL", "deepseek-flash"),
-		EncryptionKey:     envSecret("JURIONA_ENCRYPTION_KEY", "JURIONA_ENCRYPTION_KEY_FILE"),
-		SecretManagerMode: secretManagerMode,
-		VaultAddress:      os.Getenv("VAULT_ADDR"),
-		VaultToken:        os.Getenv("VAULT_TOKEN"),
-		VaultTransitKey:   envString("VAULT_TRANSIT_KEY", "juriona"),
-		VaultNamespace:    os.Getenv("VAULT_NAMESPACE"),
-		Environment:       environment,
+		HTTPAddr:               envString("JURIONA_HTTP_ADDR", ":9852"),
+		DatabaseURL:            databaseURL,
+		FileStorageDir:         envString("JURIONA_FILE_STORAGE_DIR", "./data/files"),
+		BackupDir:              envString("JURIONA_BACKUP_DIR", "./data/backups"),
+		OpenAPIDocURL:          envString("JURIONA_OPENAPI_DOC_URL", "/openapi.yaml"),
+		AccessTokenTTL:         accessTTL,
+		RefreshTokenTTL:        refreshTTL,
+		InvitationTTL:          invitationTTL,
+		MaxUploadBytes:         maxUploadBytes,
+		MaxMailAttachmentBytes: attachmentLimit,
+		MaxMailMessageBytes:    messageLimit,
+		CORSOrigins:            splitCSV(envString("JURIONA_CORS_ORIGINS", "*")),
+		DeepSeekBaseURL:        envString("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+		DeepSeekModel:          envString("DEEPSEEK_MODEL", "deepseek-flash"),
+		EncryptionKey:          envSecret("JURIONA_ENCRYPTION_KEY", "JURIONA_ENCRYPTION_KEY_FILE"),
+		SecretManagerMode:      secretManagerMode,
+		VaultAddress:           os.Getenv("VAULT_ADDR"),
+		VaultToken:             os.Getenv("VAULT_TOKEN"),
+		VaultTransitKey:        envString("VAULT_TRANSIT_KEY", "juriona"),
+		VaultNamespace:         os.Getenv("VAULT_NAMESPACE"),
+		Environment:            environment,
 	}, nil
 }
 

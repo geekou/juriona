@@ -164,6 +164,17 @@ Compose 默认 API 地址为 `http://localhost:9852`，健康检查为 `/healthz
 
 停止服务但保留数据：`docker compose down`。删除数据库和附件数据是破坏性操作，应明确执行 `docker compose down -v`。
 
+## 邮件大小限制
+
+发送附件请先创建邮件草稿，再添加已通过扫描且有权下载的文档版本。`POST /api/v1/mail/messages/send` 仅发送纯文本。普通文档上传上限与下列两项独立，均以字节配置，修改后重启 API（Compose 需重新创建 API 容器）。
+
+| 变量 | 默认值 | 检查时机 |
+| --- | --- | --- |
+| `JURIONA_MAX_MAIL_ATTACHMENT_BYTES` | 20971520（20 MiB） | 添加附件时按文档版本去重合计，发送前复核实际文件 |
+| `JURIONA_MAX_MAIL_MESSAGE_BYTES` | 29360128（28 MiB） | 发送前计算完整邮件，含头部、正文、MIME 边界、Base64 编码与换行 |
+
+超限返回 HTTP 413。`MAIL_ATTACHMENTS_TOO_LARGE` 表示附件合计过大，`MAIL_MESSAGE_TOO_LARGE` 表示编码后邮件过大，`MAIL_PROVIDER_SIZE_LIMIT` 表示 SMTP 服务商的大小限制。服务商限制可能更低。草稿超限后保留，缩短正文或另建草稿分批添加附件后再发送。
+
 ## API 约定
 
 - Bearer access token 不透明且短期有效；refresh token 轮换并可撤销。

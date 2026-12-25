@@ -2,19 +2,18 @@ package httpapi
 
 import (
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"mime"
 	"net"
 	"net/http"
 	"net/smtp"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type mailDraftInput struct {
@@ -161,21 +160,50 @@ func (a *API) attachMailDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document version not found")
 		return
 	}
+	// Serialize additions with other attachments and the transition to sending.
+	tx, err := a.DB.Begin(r.Context())
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(r.Context())
 	var draftCase *uuid.UUID
-	if err := a.DB.QueryRow(r.Context(), `SELECT case_id FROM mail_drafts WHERE id=$1 AND user_id=$2 AND status='draft'`, draftID, user.ID).Scan(&draftCase); err != nil {
+	err = tx.QueryRow(r.Context(), `SELECT case_id FROM mail_drafts WHERE id=$1 AND user_id=$2 AND status='draft' FOR UPDATE`, draftID, user.ID).Scan(&draftCase)
+	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "draft not found")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
 		return
 	}
 	if draftCase != nil && *draftCase != caseID {
 		writeError(w, r, http.StatusBadRequest, "CASE_MISMATCH", "attachment does not belong to draft case")
 		return
 	}
-	_, err = a.DB.Exec(r.Context(), `INSERT INTO mail_draft_attachments(draft_id,document_version_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, draftID, input.DocumentVersionID)
+	_, err = tx.Exec(r.Context(), `INSERT INTO mail_draft_attachments(draft_id,document_version_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, draftID, input.DocumentVersionID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"draftId": draftID, "documentVersionId": input.DocumentVersionID})
+	// Sum after ON CONFLICT so attaching the same version twice counts once.
+	var total int64
+	err = tx.QueryRow(r.Context(), `SELECT COALESCE(SUM(v.byte_size),0)::bigint
+ FROM mail_draft_attachments da JOIN document_versions v ON v.id=da.document_version_id WHERE da.draft_id=$1`, draftID).Scan(&total)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	lim := a.mailLimits()
+	if total > lim.attachments {
+		lim.writeError(w, r, errMailAttachmentsTooLarge)
+		return
+	}
+	if err = tx.Commit(r.Context()); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"draftId": draftID, "documentVersionId": input.DocumentVersionID, "attachmentBytes": total, "attachmentLimitBytes": lim.attachments, "messageLimitBytes": lim.message})
 }
 
 func (a *API) sendMailDraft(w http.ResponseWriter, r *http.Request) {
@@ -234,15 +262,18 @@ func (a *API) sendMailDraft(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	raw, err := buildMailMIME(email, recipients, ccRecipients, subject, body, attachments)
+	lim := a.mailLimits()
+	raw, err := lim.buildMailMIME(email, recipients, ccRecipients, subject, body, attachments)
 	if err != nil {
 		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
-		writeServerError(w, r, err)
+		if !lim.writeError(w, r, err) {
+			writeServerError(w, r, err)
+		}
 		return
 	}
 	if err := deliverSMTP(email, smtpAddr, code, append(append([]string{}, recipients...), ccRecipients...), raw); err != nil {
 		_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
-		writeError(w, r, http.StatusBadGateway, "MAIL_SEND_FAILED", err.Error())
+		writeDeliveryError(w, r, err)
 		return
 	}
 	_, err = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='sent',sending_started_at=NULL,sending_token=NULL,updated_at=now() WHERE id=$1 AND user_id=$2 AND sending_token=$3`, draftID, user.ID, sendingToken)
@@ -320,42 +351,13 @@ func (a *API) draftAttachments(r *http.Request, draftID, userID uuid.UUID) ([]ma
 		}
 		items = append(items, mailAttachment{safeFilename(name), typ, path})
 	}
-	return items, nil
+	return items, rows.Err()
 }
 func nullableJSONSlice(value []string) any {
 	if value == nil {
 		return nil
 	}
 	return mustJSON(value)
-}
-func buildMailMIME(from string, to, cc []string, subject, body string, attachments []mailAttachment) ([]byte, error) {
-	boundary := "juriona-" + uuid.NewString()
-	var b strings.Builder
-	b.WriteString("From: " + from + "\r\nTo: " + strings.Join(to, ", ") + "\r\n")
-	if len(cc) > 0 {
-		b.WriteString("Cc: " + strings.Join(cc, ", ") + "\r\n")
-	}
-	b.WriteString("Subject: " + mime.QEncoding.Encode("UTF-8", subject) + "\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n\r\n--" + boundary + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + body + "\r\n")
-	for _, attachment := range attachments {
-		data, err := os.ReadFile(attachment.Path)
-		if err != nil {
-			return nil, err
-		}
-		encoded := make([]byte, base64.StdEncoding.EncodedLen(len(data)))
-		base64.StdEncoding.Encode(encoded, data)
-		filename := safeFilename(attachment.Filename)
-		b.WriteString("--" + boundary + "\r\nContent-Type: " + mime.FormatMediaType(attachment.ContentType, map[string]string{"name": filename}) + "\r\nContent-Disposition: " + mime.FormatMediaType("attachment", map[string]string{"filename": filename}) + "\r\nContent-Transfer-Encoding: base64\r\n\r\n")
-		for start := 0; start < len(encoded); start += 76 {
-			end := start + 76
-			if end > len(encoded) {
-				end = len(encoded)
-			}
-			b.Write(encoded[start:end])
-			b.WriteString("\r\n")
-		}
-	}
-	b.WriteString("--" + boundary + "--\r\n")
-	return []byte(b.String()), nil
 }
 
 func deliverSMTP(from, address, password string, recipients []string, raw []byte) error {
@@ -365,16 +367,23 @@ func deliverSMTP(from, address, password string, recipients []string, raw []byte
 	}
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 8 * time.Second}, "tcp", address, &tls.Config{ServerName: host})
 	if err != nil {
-		return err
+		return errSMTPConnect
+	}
+	if err := conn.SetDeadline(time.Now().Add(60 * time.Second)); err != nil {
+		_ = conn.Close()
+		return errSMTPConnect
 	}
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		_ = conn.Close()
-		return err
+		return errSMTPConnect
 	}
 	defer client.Close()
 	if err := client.Auth(smtp.PlainAuth("", from, password, host)); err != nil {
-		return err
+		return errSMTPAuth
+	}
+	if ok, size := client.Extension("SIZE"); ok && smtpLimitExceeded(size, len(raw)) {
+		return errSMTPSize
 	}
 	if err := client.Mail(from); err != nil {
 		return err
@@ -389,11 +398,13 @@ func deliverSMTP(from, address, password string, recipients []string, raw []byte
 		return err
 	}
 	if _, err := writer.Write(raw); err != nil {
-		_ = writer.Close()
+		// Do not finalize a partially written DATA body. The deferred client close aborts it.
 		return err
 	}
 	if err := writer.Close(); err != nil {
 		return err
 	}
-	return client.Quit()
+	// DATA has already been accepted. A failed QUIT must not invite a duplicate send.
+	_ = client.Quit()
+	return nil
 }

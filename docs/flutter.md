@@ -154,6 +154,10 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 ### 邮件草稿与异步任务
 
+- `POST /mail/drafts/{draftID}/attachments` 提交 `{"documentVersionId":"文档版本 UUID"}`。成功时返回 `attachmentBytes`（当前合计）、`attachmentLimitBytes`、`messageLimitBytes`，单位均为字节。相同版本重复添加不重复计数。发送附件需通过草稿，直接发送仅支持文本。
+- HTTP 413：`MAIL_ATTACHMENTS_TOO_LARGE` 提示“附件合计超过限制，请减少或压缩附件”；`MAIL_MESSAGE_TOO_LARGE` 提示“编码后整封邮件过大，请缩短正文或拆分发送”；`MAIL_PROVIDER_SIZE_LIMIT` 提示“邮箱服务器限制了邮件大小，请减小后重试”。本地默认上限分别为 20 MiB 和 28 MiB，Base64 编码、换行和邮件头也占用空间。
+- 添加超限时仅本次添加失败，发送超限时草稿恢复可编辑。需要减少已添加的附件时可另建草稿分批发送。其他 SMTP 失败按 `502 MAIL_SEND_FAILED` 处理，避免自动重发。
+
 - 邮件草稿：`GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent`。真正发信必须传 `confirmed: true`。草稿状态可能为 `draft`、`sending`、`sent` 或 `sent_unknown`；`sent_unknown` 不应自动重发。
 - 导出：`POST /exports` 返回 `202`，用返回的 `id` 调用 `GET /exports/{exportID}` 轮询并从 `/exports/{exportID}/content` 下载；下载响应不缓存。
 - 管理员备份恢复：`POST /api/v1/admin/backups` 和 `POST /api/v1/admin/restores` 返回异步任务。查询 `GET /admin/backups/{backupID}` 时通过 `artifactsReady` 判断产物是否就绪，服务端不返回内部文件路径。恢复详情的 `mode` 为 `isolated_validation`；审批在状态不匹配时返回 `409`，待审批且确认后返回 `501 PRODUCTION_RESTORE_DISABLED`。备份产物使用 AES-256-GCM 分块加密；恢复仅做隔离可读性、归档路径和校验验证，不切换当前数据库。
