@@ -1,12 +1,27 @@
 # 智律通 Juriona
 
-> **v0.2.0**：完成后端并发、安全、后台任务和 tRPC-Agent-Go Runtime 第二版集成。真实 DeepSeek、邮箱和 Vault Transit 供应商联调仍需部署环境验证。
+> **v0.3.0**：新增独立的 DeepSeek 多轮聊天、登录邮箱与密码修改以及私有头像管理。详见 [更新记录](CHANGELOG.md)。
+>
+> **从旧版升级**：先备份数据库。新版登录和鉴权依赖迁移 `00015_user_avatar.sql`。Docker Compose 会自动运行迁移，独立部署请先运行 `juriona-migrate -command up`。具体步骤见下方「部署升级」。
 
 Juriona 是面向律师办案场景的 Go 模块化单体后端，为 Flutter 客户端提供版本化 REST API、SSE 和异步任务接口。
 
 ## 免责声明
 
 Juriona 的计算结果、法规检索结果和 AI 分析仅供参考，必须由具备相应资质的执业律师复核，不构成正式法律意见，也不替代法律检索、专业判断或正式法律服务。
+
+## 本版新增接口
+
+以下路径均以 `/api/v1` 为前缀，需要登录后使用 Bearer 令牌。
+
+| 使用场景 | 接口 | 使用说明 |
+| --- | --- | --- |
+| 普通对话 | `GET/POST /ai/chats`、`PATCH/DELETE /ai/chats/{chatID}` | 管理本人会话，支持自动标题、改名和删除。 |
+| 发送与回看消息 | `GET/POST /ai/chats/{chatID}/messages` | 发送时可选 JSON 或 SSE，使用本人的 DeepSeek 配置。普通聊天不读取案件材料或 Agent 记忆。 |
+| 账号安全 | `PUT /me/email`、`PUT /me/password` | 提交当前密码。成功后所有设备需重新登录；更换登录邮箱不会更改收发信配置。 |
+| 头像 | `GET/PUT/DELETE /me/avatar` | 仅本人可读。上传或替换 JPEG、PNG，最大 2 MiB，宽高均不超过 2048 像素。 |
+
+请求示例与错误处理见 [Flutter 对接指南](docs/flutter.md)，完整接口见 [OpenAPI](docs/openapi.yaml)。
 
 ## 当前实现
 
@@ -24,6 +39,18 @@ Juriona 的计算结果、法规检索结果和 AI 分析仅供参考，必须�
 - 文件扫描会校验大小、SHA-256 和内容 MIME；扫描通过前不能下载、外发、OCR 或作为邮件附件。案件撤销协作后，案件相关列表、AI、转写、外发文件和邮件草稿都会重新检查授权。
 - 密钥管理器支持本地 AES-GCM 开发模式和 Vault Transit 生产模式；生产环境拒绝使用本地密钥模式。管理员可以查询密钥管理器状态并触发 Vault Transit 轮换。
 - OpenAPI 3.0.3：`GET /openapi.yaml`。
+
+### 个人设置
+
+头像功能依赖 `00015_user_avatar.sql`，具体命令见“部署升级”一节。用户可修改昵称、更换登录邮箱、修改密码，以及上传、替换、查看和删除自己的头像。头像以重新编码的 JPEG 或 PNG 存入 PostgreSQL。更换登录邮箱和修改密码均验证当前密码并撤销全部会话；当前未验证新邮箱的收件权。邀请注册、用户 ID、业务数据归属和收发信配置保持不变。接口见 [Flutter 个人设置](docs/flutter.md#个人设置)。
+
+### DeepSeek 纯聊天
+
+纯聊天依赖 `00014_plain_chat.sql`，请按“部署升级”一节执行全部待应用的迁移。纯聊天无需 Worker。用户在 `/api/v1/me/ai-profile` 设置并启用自己的 DeepSeek 密钥、HTTPS 服务地址及模型。每轮由 API 读取该账号配置，直接请求 Chat Completions，开启 `safety_check.level=high`。聊天只使用此会话的文本上下文，不访问 Agent、工具、案件、文档或记忆。问答保存在 PostgreSQL，删除会话会一并删除在线库中的问答。
+
+用登录令牌调用 `POST /api/v1/ai/chats`，请求体 `{}`。将返回的 `id` 代入 `POST /api/v1/ai/chats/{chatID}/messages`，发送 `{"message":"你好","stream":false}`。设为 `true` 即可在同一请求中接收 SSE。详见 [Flutter 对接指南](docs/flutter.md) 和 [OpenAPI](docs/openapi.yaml) 的 Chat 分组。
+
+参考：[DeepSeek 构建 Chatbot](https://api-docs.deepseek.com/zh-cn/guides/build_a_chatbot/) · [chat-demo](https://github.com/deepseek-ai/chat-demo)。
 
 ### Agent Runtime 模式
 
@@ -45,6 +72,44 @@ Juriona 的计算结果、法规检索结果和 AI 分析仅供参考，必须�
 - 进程：`juriona-api` 提供 HTTP；`juriona-worker` 独立处理导出、文件扫描、OCR、ASR、备份和恢复任务；`juriona-migrate` 执行数据库迁移。
 - 业务模块：案件与协作、客户、日程/待办、文档与扫描、AI/DeepSeek、法规资讯/模板、财务/账单、邮件草稿、导出、转写、备份恢复、MCP/Skills/Memory。
 - 部署：API 和 Worker 共用一个最小运行镜像；附件和备份使用独立私有卷；密钥通过环境变量或 Vault Transit/KMS 注入。
+
+## 部署升级：迁移到 00015（必读）
+
+**升级已有数据库时，先备份数据库，再执行迁移，确认成功后再启动新版 API 和 Worker。** 新版登录和鉴权会读取 `users.avatar`，跳过 `00015_user_avatar.sql` 可能导致登录及需要认证的请求失败。
+
+请从新版项目根目录执行以下任一流程。迁移工具会按版本顺序补齐目标数据库尚未执行的迁移，包括 `00014_plain_chat.sql`（纯聊天）和 `00015_user_avatar.sql`（头像）。已应用的迁移不会重复执行，无需手动导入 SQL。
+
+### 使用 Docker Compose 升级
+
+```bash
+docker compose up -d --build
+docker compose ps -a migrate
+docker compose logs migrate
+```
+
+Compose 会先运行 `migrate`，成功后才启动依赖它的新版服务。确认 `migrate` 的退出码为 `0`；一次性迁移容器显示 `Exited (0)` 属于正常情况。若失败，请查看日志并修复后重试，保留现有数据库和密钥卷。
+
+### 本机或独立部署
+
+加载与目标 API 相同的数据库配置（`JURIONA_DATABASE_URL`，如使用密码文件还需 `JURIONA_DATABASE_PASSWORD_FILE`），确认连接的是待升级的数据库。
+
+```bash
+go run ./cmd/juriona-migrate -command up
+go run ./cmd/juriona-migrate -command status
+```
+
+确认 `up` 成功，且 `status` 中 `00015_user_avatar.sql` 已显示应用时间。如果使用预编译程序，将 `go run ./cmd/juriona-migrate` 替换为 `juriona-migrate`，并确保部署目录中包含新版 `db/migrations/`。
+
+### 升级后验证
+
+在目标数据库执行以下只读查询，应返回一行 `bytea`。如果没有结果，请检查数据库连接和迁移日志。
+
+```sql
+SELECT data_type
+FROM information_schema.columns
+WHERE table_schema = current_schema()
+  AND table_name = 'users' AND column_name = 'avatar';
+```
 
 ## 本地运行
 

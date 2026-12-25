@@ -16,6 +16,17 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 - 需要认证的请求使用 `Authorization: Bearer <accessToken>`；不要把 token 放到 URL、日志或错误上报内容中。
 - 建议所有请求携带客户端生成的 `X-Request-ID`，值应为 1–128 字节且不含 ASCII 控制字符。缺失或无效时服务端生成 UUID，以响应头为准。
 
+## 个人设置
+
+以下路径相对于 `/api/v1`，都需要当前账号的 Bearer token。通过 HTTPS 提交凭据，关闭请求体日志。邀请注册流程保持不变。
+
+- 昵称：`PATCH /me` 提交 `{"displayName":"新昵称"}`。登录、注册、刷新令牌响应中的 `user` 和 `GET/PATCH /me` 返回的用户对象均包含 `hasAvatar`。
+- 更换登录邮箱：`PUT /me/email` 提交 `{"email":"new@example.org","currentPassword":"当前密码"}`。请让用户核对新地址，最长 254 字节。当前仅验证密码与邮箱格式，未验证新邮箱的收件权。`400 EMAIL_UNCHANGED` 表示地址未变，`400 INVALID_MAIL_ADDRESS` 表示格式错误，`409 EMAIL_ALREADY_EXISTS` 表示地址已占用。此操作不改变 `/me/mail-profile` 的收发信邮箱。
+- 修改密码：`PUT /me/password` 提交 `{"currentPassword":"当前密码","newPassword":"用户输入的新密码"}`。新密码至少 10 个字符，不能全为空白或与旧密码相同，否则返回 `400 INVALID_PASSWORD`。
+- 这两项敏感操作返回 `403 INVALID_CURRENT_PASSWORD` 时提示重新输入当前密码。成功均返回 `204`（空响应体），所有设备的 access token 和 refresh token 立即失效。清除本地令牌并返回登录页，使用更新后的凭据重新登录。
+- 头像：使用 `PUT /me/avatar` 提交 `multipart/form-data`，只传文件字段 `file`；首次上传与替换共用同一接口。可用 Dio `FormData.fromMap({'file': await MultipartFile.fromFile(path)})`。支持 JPEG、PNG，宽高各不超过 2048 像素，原图和重新编码结果各不超过 2 MiB。`413 FILE_TOO_LARGE` 提示压缩，`415 INVALID_AVATAR` 提示重新选择图片。失败保留原头像。
+- 上传成功返回 `204`，重新请求 `GET /me/avatar`，以 `ResponseType.bytes` 读取图片并用 `Image.memory` 显示。头像仅本人可见，避免跨账号缓存。`hasAvatar=false` 或 `404 AVATAR_NOT_FOUND` 时显示默认头像。`DELETE /me/avatar` 清除头像，返回 `204`。
+
 ## 统一响应
 
 成功响应使用 JSON；列表响应通常为：
@@ -63,6 +74,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 模块 | 接口 |
 | --- | --- |
 | 认证与账号 | `POST /auth/login`、`POST /auth/refresh`、`POST /auth/register`、`POST /auth/logout`、`GET/PATCH /me` |
+| 个人设置 | `PUT /me/email`、`PUT /me/password`、`GET/PUT/DELETE /me/avatar` |
 | 工作台 | `GET /dashboard`、`GET /search` |
 | 案件 | `GET/POST /cases`、`GET/PATCH /cases/{caseID}`、`POST /cases/{caseID}/close`、`GET /cases/{caseID}/print` |
 | 事项与当事人 | `GET/POST /cases/{caseID}/matters`、`PATCH /cases/{caseID}/matters/{matterID}`、`GET/POST /cases/{caseID}/parties`、`PATCH /cases/{caseID}/parties/{partyID}` |
@@ -70,7 +82,8 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 客户 | `GET/POST /clients`、`GET/PATCH /clients/{clientID}` |
 | 日程与待办 | `GET/POST /calendar-events`、`PATCH /calendar-events/{eventID}`、`GET/POST /tasks`、`PATCH /tasks/{taskID}` |
 | 文档 | `GET/POST /cases/{caseID}/documents`、`GET/PATCH /documents/{documentID}`、`POST /documents/{documentID}/versions`、`GET /documents/{documentID}/content` |
-| AI 会话与运行 | `GET/POST /ai/sessions`、`POST /ai/sessions/{sessionID}/runs`、`GET /ai/runs/{runID}`、`GET /ai/runs/{runID}/events`、`POST /ai/runs/{runID}/cancel` |
+| 纯聊天 | `GET/POST /ai/chats`、`PATCH/DELETE /ai/chats/{chatID}`、`GET/POST /ai/chats/{chatID}/messages` |
+| Agent 会话与运行 | `GET/POST /ai/sessions`、`POST /ai/sessions/{sessionID}/runs`、`GET /ai/runs/{runID}`、`GET /ai/runs/{runID}/events`、`POST /ai/runs/{runID}/cancel` |
 | AI 配置与记忆 | `GET/PUT /me/ai-profile`、`GET/POST /me/ai-memories`、`DELETE /me/ai-memories/{memoryID}` |
 | 邮箱 | `GET/PUT/DELETE /me/mail-profile`、`GET /mail/messages`、`GET /mail/messages/{sequence}`、`POST /mail/messages/send` |
 | 邮件草稿 | `GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent` |
@@ -97,7 +110,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 - 日程使用 `startsAt`、`endsAt` 和 `dueDate`，待办使用 `dueAt`。更新日程时也会结合原有时间校验，结束早于开始返回 `400 INVALID_TIME_RANGE`。
 - 计算器 `kind` 为 `litigation_fee`、`preservation_fee` 时提交 `amount`；`delay_interest` 提交 `principal`、`startDate`、`endDate`。
 
-请求字段与常见响应见 `GET /openapi.yaml` 为准；可直接导入 Swagger UI、Postman 或 OpenAPI Generator。
+请求字段与常见响应见 `GET /openapi.yaml`；可直接导入 Swagger UI、Postman 或 OpenAPI Generator。
 
 ## 文件上传与下载
 
@@ -108,11 +121,23 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 - 服务端每次检查当前案件授权；响应 `Cache-Control: no-store`。
 - 文件扫描未通过前，客户端不应提供预览或下载入口。
 
-## AI SSE
+## 纯聊天（DeepSeek）
+
+所有请求使用 Juriona 的 Bearer token。每个账号在设置页通过 HTTPS `PUT /me/ai-profile` 配置自己的 `apiKey`、`baseUrl`（如 `https://api.deepseek.com`）、`model`（如 `deepseek-flash`）、`thinkingDefault` 和 `enabled: true`。已配置的账号可直接复用。`GET /me/ai-profile` 返回 `enabled` 和 `apiKeyConfigured`，不会回传密钥。聊天请求只发送下列参数，禁止传入密钥、用户 ID、角色历史、案件、文件或工具。
+
+1. `POST /ai/chats` 发送 `{}` 或 `{"title":"合同咨询"}`，从 `201` 响应取 `id`。空标题在首次成功时采用提问前 40 个字符（合并空白）。
+2. `POST /ai/chats/{chatID}/messages` 发送 `{"message":"如何区分定金和订金？","thinking":"none"}`。默认返回 `200` JSON，读取 `answer`；`finishReason=length` 表示回答达到长度上限。`thinking` 可选 `none`、`low`、`high`、`max`，省略沿用账号默认值。仅保存和展示回答正文。
+3. 追问时向同一地址发送 `{"message":"给我一个例子。","stream":true}`。Dio 设置 `ResponseType.stream`，按响应 Content-Type 分流。SSE 直接来自本次 POST，用连续 UTF-8 解码器和行解析器按空行分帧，解析 `data` JSON。`chat.started` 返回 `chatId`、`model`，逐个拼接 `message.delta.text`；`chat.completed` 返回 `turn`、`finishReason`、`createdAt`，表示本轮已入库。`chat.failed` 返回 `code`、`requestId`，丢弃本轮临时输出；`CHAT_REFUSED` 显示拒答提示。用户可取消 HTTP 请求停止生成。聊天不支持 Last-Event-ID 重放，断线后先刷新历史，避免重复计费。
+4. `GET /ai/chats/{chatID}/messages?after=0&limit=20` 返回 `chat`、`items`、`hasMore`。每项与非流式响应相同，含 `turn`、`question`、`answer`、`model`、`finishReason`、`createdAt`。升序分页时用最后一项的 `turn` 作为下一页 `after`。`GET /ai/chats?offset=0&limit=20` 按更新时间倒序列出会话。两处 `limit` 均为 1–50，默认 20。
+5. `PATCH /ai/chats/{chatID}` 发送 `{"title":"新标题"}`（非空，最多 120 字符）；`DELETE /ai/chats/{chatID}` 永久删除本地会话和历史，成功返回 `204`。
+
+同一会话一次只生成一条回复，`busy=true` 时禁用发送。`409 CHAT_BUSY` 请稍后刷新；`409 CHAT_PROFILE_REQUIRED` 或 `CHAT_PROFILE_INVALID` 引导检查设置；`502 CHAT_KEY_REJECTED` 或 `CHAT_BALANCE_REQUIRED` 检查供应商密钥或余额；`429` 请退避。流开始前的错误是 JSON，流开始后检查失败事件。单条提问最多 64 KiB。每次请求将本轮提问和最近最多 32 轮完整问答（合计 256 KiB，按 UTF-8 字节计）发往当前配置的服务，切换服务地址前请注意历史内容。只有账号本人可查阅；服务端以明文保存问答，请勿粘贴未经授权的案件材料。输出需标记 AI 生成，供律师复核。
+
+## Agent 运行 SSE
 
 1. `POST /ai/sessions/{sessionID}/runs` 返回 `202` 和 `runId`、`jobId`、`status: queued`、`agentMode`、`eventsUrl`。需启动 Worker 处理队列。`runId` 用于状态、事件和取消；`jobId` 用于通用作业查询。`eventsUrl` 已含 `/api/v1`。省略 `thinking` 时沿用账号默认设置。
 2. `GET /ai/runs/{runID}/events` 使用 `text/event-stream` 连接。
-3. 事件名包括：`run.started`、`reasoning.delta`、`message.delta`、`agent.event`、`run.completed`。
+3. 事件名包括：`run.started`、`reasoning.delta`、`message.delta`、`agent.event`、`run.completed`、`run.failed`。
 4. 事件有递增 `id`；断线重连时带 `Last-Event-ID`。重连前服务端重新鉴权，撤销协作后不能继续得到该案件的事件。
 5. `reasoning.delta` 是分析过程事件，不要默认展示为最终法律意见。只展示最终 `message.delta` 聚合结果，并标记“AI 生成，待律师复核”。
 6. `public_search` 必须显式传 `publicSearchConfirmed: true`；案件材料不会因启用搜索自动发送。
@@ -178,7 +203,7 @@ AI 运行、OCR、转写、导出、备份和恢复提交后返回 `202`，其�
 - `scanStatus`：`pending`、`passed`、`failed`；只有 `passed` 才显示预览、下载、OCR 或外发按钮。
 - 任务状态通常为 `queued`、`running`、`completed`、`failed`；备份/恢复还可能返回 `succeeded`、`validating`。
 
-## SSE 客户端注意事项
+## Agent SSE 客户端注意事项
 
 - SSE 响应是 `text/event-stream`，每条事件包含 `id`、`event` 和 `data`。
 - 保存最后一个整数 `id`，断线重连时设置 `Last-Event-ID`。

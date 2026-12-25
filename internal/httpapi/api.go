@@ -33,6 +33,7 @@ type contextKey string
 const userContextKey contextKey = "juriona.user"
 
 type User struct {
+	HasAvatar   bool      `json:"hasAvatar"`
 	ID          uuid.UUID `json:"id"`
 	Email       string    `json:"email"`
 	DisplayName string    `json:"displayName"`
@@ -41,14 +42,15 @@ type User struct {
 }
 
 type API struct {
-	DB          *pgxpool.Pool
-	Config      config.Config
-	Logger      *slog.Logger
-	Secrets     security.SecretManager
-	runtime     *agentRuntime
-	runtimeOnce sync.Once
-	workerOnce  sync.Once
-	workerSlots chan struct{}
+	chatTransport http.RoundTripper // Optional transport for provider tests.
+	DB            *pgxpool.Pool
+	Config        config.Config
+	Logger        *slog.Logger
+	Secrets       security.SecretManager
+	runtime       *agentRuntime
+	runtimeOnce   sync.Once
+	workerOnce    sync.Once
+	workerSlots   chan struct{}
 }
 
 func (a *API) secretManager() security.SecretManager {
@@ -99,6 +101,11 @@ func (a *API) Routes() http.Handler {
 			r.Post("/auth/logout", a.logout)
 			r.Get("/me", a.me)
 			r.Patch("/me", a.updateMe)
+			r.Put("/me/email", a.changeEmail)
+			r.Put("/me/password", a.changePassword)
+			r.Get("/me/avatar", a.getAvatar)
+			r.Put("/me/avatar", a.putAvatar)
+			r.Delete("/me/avatar", a.deleteAvatar)
 			r.Get("/dashboard", a.dashboard)
 			r.Get("/cases", a.listCases)
 			r.Post("/cases", a.createCase)
@@ -131,6 +138,12 @@ func (a *API) Routes() http.Handler {
 			r.Patch("/documents/{documentID}", a.updateDocument)
 			r.Post("/documents/{documentID}/versions", a.uploadDocumentVersion)
 			r.Get("/documents/{documentID}/content", a.downloadDocument)
+			r.Get("/ai/chats", a.listChats)
+			r.Post("/ai/chats", a.createChat)
+			r.Patch("/ai/chats/{chatID}", a.renameChat)
+			r.Delete("/ai/chats/{chatID}", a.deleteChat)
+			r.Get("/ai/chats/{chatID}/messages", a.chatHistory)
+			r.Post("/ai/chats/{chatID}/messages", a.sendChat)
 			r.Post("/ai/sessions", a.createAISession)
 			r.Get("/ai/sessions", a.listAISessions)
 			r.Post("/ai/sessions/{sessionID}/runs", a.createAIRun)
@@ -296,8 +309,8 @@ func (a *API) cors(next http.Handler) http.Handler {
 		if origin != "" && (contains(a.Config.CORSOrigins, "*") || contains(a.Config.CORSOrigins, origin)) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, If-Match")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, If-Match, X-Request-ID, Last-Event-ID")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -321,11 +334,11 @@ func (a *API) authenticate(next http.Handler) http.Handler {
 		}
 		var user User
 		err := a.DB.QueryRow(r.Context(), `
-			SELECT u.id, u.email, u.display_name, u.role, u.status
+			SELECT u.id, u.email, u.display_name, u.role, u.status, u.avatar IS NOT NULL
 			FROM auth_sessions s JOIN users u ON u.id = s.user_id
 			WHERE s.access_token_hash = $1 AND s.revoked_at IS NULL
 			  AND s.access_expires_at > now() AND u.status = 'active'`, tokenHash(token)).Scan(
-			&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status)
+			&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &user.HasAvatar)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "session is invalid or expired")
 			return

@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.3.0 - 2026-12-25
+
+### Account settings
+
+- Add password-confirmed login email and password changes. Revoke all sessions on success and serialize concurrent logins against credential updates.
+- Add private avatar upload, replacement, retrieval and deletion. Migration `00015` stores re-encoded images in PostgreSQL. User responses include `hasAvatar`.
+
+### Plain chat
+
+- Add six authenticated `/ai/chats` operations, private PostgreSQL history (migration `00014`), title management, synchronous JSON and streaming SSE replies. Each turn uses the signed-in user's enabled DeepSeek profile with no Agent tools or memory.
+- Document chat in Swagger UI, OpenAPI and the Flutter guide. Cover per-user credentials, conversation context, interrupted streams and concurrent sends with provider mocks and PostgreSQL tests.
 
 ### API and background work
 
@@ -13,6 +23,11 @@
 
 - Include the API, worker, migration and administrator command sources in Git. Update Compose secret initialization and document administrator bootstrap and local configuration.
 - Sync OpenAPI and the Flutter guide with current request fields, response IDs, SSE completion handling and administrator permissions. Add a PostgreSQL integration test for external job results.
+
+### Upgrade
+
+- Back up the database before deploying. Apply `00014_plain_chat.sql` and `00015_user_avatar.sql` before starting the updated API. Authentication queries now require `users.avatar`. Compose runs migrations automatically; standalone deployments should run `juriona-migrate -command up`.
+- Login email changes do not verify mailbox ownership. Plain chat stores conversation text in PostgreSQL; API keys remain encrypted.
 
 ## v0.2.0 - 2026-12-21
 

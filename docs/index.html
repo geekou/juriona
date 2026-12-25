@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Juriona API 文档 v0.2.0</title>
+  <title>Juriona API 文档 v0.3.0</title>
   <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
 </head>
 <body>
-  <header style="padding:12px 20px;font-family:sans-serif;background:#f5f7fa">Juriona API v0.2.0 · Go backend · OpenAPI 3.0.3</header>
+  <header style="padding:12px 20px;font-family:sans-serif;background:#f5f7fa">Juriona API v0.3.0 · <a href="#/Auth">账号设置</a> · <a href="#/Chat">纯聊天</a> · <a href="#/AI">AI Agent</a> · OpenAPI 3.0.3</header>
   <div id="swagger-ui"></div>
   <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
   <script>
-    window.ui = SwaggerUIBundle({ url: '/openapi.yaml', dom_id: '#swagger-ui', deepLinking: true });
+    window.ui = SwaggerUIBundle({ url: '/openapi.yaml', dom_id: '#swagger-ui', deepLinking: true, validatorUrl: null });
   </script>
 </body>
 </html>

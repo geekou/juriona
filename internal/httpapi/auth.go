@@ -52,7 +52,28 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "email or password is incorrect")
 		return
 	}
-	response, err := a.createSession(r, user)
+	// Recheck the verified credentials under a shared row lock. A concurrent
+	// change must either revoke this new session or prevent its creation.
+	tx, err := a.DB.Begin(r.Context())
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(r.Context())
+	err = tx.QueryRow(r.Context(), `SELECT display_name,role,avatar IS NOT NULL FROM users
+ WHERE id=$1 AND email=$2 AND password_hash=$3 AND status='active' FOR SHARE`, user.ID, user.Email, passwordHash).Scan(&user.DisplayName, &user.Role, &user.HasAvatar)
+	if err == pgx.ErrNoRows {
+		writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "email or password is incorrect")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	response, err := createSessionWithExecutor(r.Context(), tx, user, a.Config.AccessTokenTTL, a.Config.RefreshTokenTTL)
+	if err == nil {
+		err = tx.Commit(r.Context())
+	}
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -107,11 +128,11 @@ func (a *API) refresh(w http.ResponseWriter, r *http.Request) {
 	var user User
 	var sessionID uuid.UUID
 	err = tx.QueryRow(r.Context(), `
-		SELECT s.id, u.id, u.email, u.display_name, u.role, u.status
+		SELECT s.id, u.id, u.email, u.display_name, u.role, u.status, u.avatar IS NOT NULL
 		FROM auth_sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.refresh_token_hash = $1 AND s.revoked_at IS NULL
-		AND s.refresh_expires_at > now() AND u.status = 'active' FOR UPDATE`, tokenHash(request.RefreshToken)).Scan(
-		&sessionID, &user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status)
+		AND s.refresh_expires_at > now() AND u.status = 'active' FOR UPDATE OF s`, tokenHash(request.RefreshToken)).Scan(
+		&sessionID, &user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &user.HasAvatar)
 	if err != nil {
 		writeError(w, r, http.StatusUnauthorized, "INVALID_REFRESH_TOKEN", "refresh token is invalid or expired")
 		return

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Juriona API
-  version: 0.2.0
+  version: 0.3.0
   description: 智律通律师办案系统 REST API。所有业务权限由服务端校验。
 servers:
   - url: http://localhost:9852/api/v1
@@ -14,6 +14,8 @@ tags:
   - name: Clients
   - name: Planner
   - name: Documents
+  - name: Chat
+    description: 账号私有的 DeepSeek 多轮文本聊天，直接在 API 进程执行。
   - name: AI
   - name: Admin
   - name: Finance
@@ -55,6 +57,92 @@ paths:
         content:
           application/json: {schema: {type: object, required: [displayName], properties: {displayName: {type: string}}}}
       responses: {'200': {$ref: '#/components/responses/User'}, '400': {$ref: '#/components/responses/Error'}}
+  /me/email:
+    put:
+      tags: [Auth]
+      security: [{bearerAuth: []}]
+      summary: 更换当前账号的登录邮箱
+      description: 验证当前密码后立即生效，未发送邮箱验证码。新邮箱最长 254 字节，忽略大小写判重。保留原用户 ID 和收发信配置。成功后全部设备需重新登录。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, currentPassword]
+              properties:
+                email: {type: string, format: email, maxLength: 254}
+                currentPassword: {type: string, format: password, writeOnly: true}
+      responses:
+        '204': {description: 登录邮箱已更新，所有会话已撤销}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /me/password:
+    put:
+      tags: [Auth]
+      security: [{bearerAuth: []}]
+      summary: 验证当前密码并设置新密码
+      description: 新密码至少 10 个字符，不能全为空白或与当前密码相同。成功后全部设备需重新登录。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: {type: string, format: password, writeOnly: true}
+                newPassword: {type: string, format: password, writeOnly: true, minLength: 10}
+      responses:
+        '204': {description: 密码已更新，所有会话已撤销}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+  /me/avatar:
+    get:
+      tags: [Auth]
+      security: [{bearerAuth: []}]
+      summary: 获取当前账号的私有头像
+      responses:
+        '200':
+          description: JPEG 或 PNG 图片，禁止缓存
+          content:
+            image/jpeg: {schema: {type: string, format: binary}}
+            image/png: {schema: {type: string, format: binary}}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+    put:
+      tags: [Auth]
+      security: [{bearerAuth: []}]
+      summary: 上传或替换我的头像
+      description: 只传一个 JPEG 或 PNG 文件，宽和高均不超过 2048 像素，原文件和重新编码的图片均不超过 2 MiB。更新失败保留旧头像。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [file]
+              properties:
+                file: {type: string, format: binary}
+      responses:
+        '204': {description: 头像已保存}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [Auth]
+      security: [{bearerAuth: []}]
+      summary: 清除当前账号头像
+      responses:
+        '204': {description: 头像已清除或原本未设置}
+        '401': {$ref: '#/components/responses/Error'}
   /dashboard:
     get:
       tags: [Cases]
@@ -152,6 +240,111 @@ paths:
       parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
       requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}, title: {type: string}, visibility: {type: string, enum: [private, shared]}, downloadAllowed: {type: boolean}}}}}}
       responses: {'201': {description: 文件已保存，异步扫描已排队, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentCreated'}}}}, '413': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}
+  /ai/chats:
+    get:
+      tags: [Chat]
+      security: [{bearerAuth: []}]
+      summary: 按更新时间倒序列出我的聊天
+      parameters:
+        - {in: query, name: offset, schema: {type: integer, minimum: 0, default: 0}}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200': {description: 会话分页, content: {application/json: {schema: {$ref: '#/components/schemas/ChatList'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+    post:
+      tags: [Chat]
+      security: [{bearerAuth: []}]
+      summary: 创建私有聊天，可传空对象，首次成功后自动补全空标题
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {title: {type: string, maxLength: 120}}}
+            example: {}
+      responses:
+        '201': {description: 已创建, content: {application/json: {schema: {$ref: '#/components/schemas/ChatSession'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+  /ai/chats/{chatID}:
+    parameters: [{in: path, name: chatID, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      tags: [Chat]
+      security: [{bearerAuth: []}]
+      summary: 重命名我的聊天
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: [title], properties: {title: {type: string, minLength: 1, maxLength: 120}}}
+      responses:
+        '200': {description: 已更新, content: {application/json: {schema: {$ref: '#/components/schemas/ChatSession'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [Chat]
+      security: [{bearerAuth: []}]
+      summary: 永久删除我的聊天及其全部本地轮次
+      responses:
+        '204': {description: 已删除}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /ai/chats/{chatID}/messages:
+    parameters: [{in: path, name: chatID, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [Chat]
+      security: [{bearerAuth: []}]
+      summary: 按轮次升序读取会话信息和成对的提问、回答
+      parameters:
+        - {in: query, name: after, description: 仅返回该轮次之后的记录, schema: {type: integer, minimum: 0, default: 0}}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200': {description: 历史分页, content: {application/json: {schema: {$ref: '#/components/schemas/ChatHistory'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+    post:
+      tags: [Chat]
+      security: [{bearerAuth: []}]
+      summary: 发送文本，直接返回 JSON 或 SSE
+      description: |
+        每轮使用当前用户 /me/ai-profile 中启用的 HTTPS 地址、模型与密钥。仅发送本次文本及最近 32 轮完整问答（文本合计不超过 256 KiB），无工具、案件或 Agent 记忆。最长等候 10 分钟。
+        stream=true 在本次 POST 返回 SSE。chat.started 含 chatId、model；message.delta 含 text；chat.completed 含 turn、finishReason、createdAt，表示已保存；chat.failed 含 code、requestId，应丢弃临时文本。没有事件重放，断线先查询历史。
+        409 可能为 CHAT_BUSY、CHAT_PROFILE_REQUIRED、CHAT_PROFILE_INVALID 或 CHAT_CHANGED。422 CHAT_REFUSED 表示拒答。502 包括 CHAT_KEY_REJECTED、CHAT_BALANCE_REQUIRED、CHAT_UPSTREAM_ERROR、CHAT_RESPONSE_INVALID。503 CHAT_KEY_UNAVAILABLE 表示密钥读取失败。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatInput'}
+            example: {message: 请用三句话解释诉讼时效。, stream: false}
+      responses:
+        '200':
+          description: 已保存的一轮问答，或本次流式响应
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/ChatTurn'}}
+            text/event-stream:
+              schema: {type: string}
+              example: |
+                event: chat.started
+                data: {"chatId":"423390e8-978d-4cd4-ac8b-b5267af54b18","model":"deepseek-flash"}
+
+                event: message.delta
+                data: {"text":"你好！"}
+
+                event: chat.completed
+                data: {"turn":1,"finishReason":"stop","createdAt":"2026-12-25T12:00:00Z"}
+
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
   /ai/sessions:
     get: {tags: [AI], security: [{bearerAuth: []}], summary: 当前律师的 AI 会话, responses: {'200': {$ref: '#/components/responses/List'}}}
     post:
@@ -174,7 +367,7 @@ paths:
       tags: [AI]
       security: [{bearerAuth: []}]
       summary: 'SSE 流式事件'
-      description: '使用 Last-Event-ID 续传。事件包括 run.started、agent.event、reasoning.delta、message.delta 和 run.completed。流提前关闭时查询运行详情确认状态及错误码。'
+      description: '使用 Last-Event-ID 续传。事件包括 run.started、agent.event、reasoning.delta、message.delta、run.completed 和 run.failed。流提前关闭时查询运行详情确认状态及错误码。'
       parameters: [{in: path, name: runID, required: true, schema: {type: string, format: uuid}}, {in: header, name: Last-Event-ID, schema: {type: string}}]
       responses: {'200': {description: 按 sequence 顺序输出事件，连接结束后查询运行状态。, content: {text/event-stream: {schema: {type: string}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /search:
@@ -367,6 +560,47 @@ components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer, bearerFormat: opaque}
   schemas:
+    ChatInput:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message: {type: string, minLength: 1, description: 非空文本，最多 65536 个 UTF-8 字节}
+        stream: {type: boolean, default: false}
+        thinking: {type: string, enum: [none, low, high, max], description: 省略时使用账号 thinkingDefault，none 关闭思考。仅返回最终回答正文。}
+    ChatSession:
+      type: object
+      required: [id, title, turns, busy, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        title: {type: string, maxLength: 120}
+        turns: {type: integer, minimum: 0}
+        busy: {type: boolean}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    ChatTurn:
+      type: object
+      required: [turn, question, answer, model, finishReason, createdAt]
+      properties:
+        turn: {type: integer, minimum: 1}
+        question: {type: string}
+        answer: {type: string}
+        model: {type: string}
+        finishReason: {type: string, enum: [stop, length], description: length 表示已达到生成长度限制}
+        createdAt: {type: string, format: date-time}
+    ChatList:
+      type: object
+      required: [items, hasMore]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/ChatSession'}}
+        hasMore: {type: boolean}
+    ChatHistory:
+      type: object
+      required: [chat, items, hasMore]
+      properties:
+        chat: {$ref: '#/components/schemas/ChatSession'}
+        items: {type: array, items: {$ref: '#/components/schemas/ChatTurn'}}
+        hasMore: {type: boolean}
     LoginRequest: {type: object, required: [email, password], properties: {email: {type: string, format: email}, password: {type: string, format: password}}}
     RegisterRequest: {type: object, required: [invitationToken, email, displayName, password], properties: {invitationToken: {type: string}, email: {type: string, format: email}, displayName: {type: string}, password: {type: string, format: password, minLength: 10}}}
     CaseInput: {type: object, required: [title], properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation, enum: [litigation, consultation, preservation, filing, other], default: consultation}, stage: {type: string, example: intake, enum: [intake, preparation, trial, execution, closed], default: intake}, courtName: {type: string}, privateNotes: {type: string}}}
@@ -391,7 +625,7 @@ components:
     MemoryInput: {type: object, required: [content], properties: {content: {type: string}, scope: {type: string, enum: [private]}, expiresAt: {type: string, format: date-time}}}
     MCPConfigInput: {type: object, required: [config], properties: {config: {type: object}, enabled: {type: boolean}}}
     SkillConfigInput: {type: object, required: [content], properties: {content: {type: string}, enabled: {type: boolean}}}
-    User: {type: object, properties: {id: {type: string, format: uuid}, email: {type: string, format: email}, displayName: {type: string}, role: {type: string}, status: {type: string}}}
+    User: {type: object, properties: {hasAvatar: {type: boolean, description: 是否已设置头像}, id: {type: string, format: uuid}, email: {type: string, format: email}, displayName: {type: string}, role: {type: string}, status: {type: string}}}
     Error: {type: object, properties: {status: {type: integer}, code: {type: string}, message: {type: string}, requestId: {type: string}}}
     CaseUpdate: {type: object, properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation, enum: [litigation, consultation, preservation, filing, other]}, stage: {type: string, example: intake, enum: [intake, preparation, trial, execution, closed]}, courtName: {type: string}, privateNotes: {type: string}}}
     ClientUpdate: {type: object, properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other]}, phone: {type: string}, email: {type: string, description: 允许空字符串；非空时须为单个邮箱地址。}, address: {type: string}, notes: {type: string}}}
@@ -424,7 +658,7 @@ components:
     UserStatus: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}}}
     BillCreated: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, currency: {type: string}}}
   responses:
-    Error: {description: Error, content: {application/problem+json: {schema: {$ref: '#/components/schemas/Error'}, example: {status: 404, code: RESOURCE_NOT_FOUND, message: resource not found, requestId: req_123}}}}
+    Error: {description: Error, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}, example: {status: 404, code: RESOURCE_NOT_FOUND, message: resource not found, requestId: req_123}}}}
     List: {description: List, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}, nextCursor: {type: string, nullable: true}}}}}}
     User: {description: User, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
     TokenResponse: {description: Tokens, content: {application/json: {schema: {type: object, properties: {accessToken: {type: string}, refreshToken: {type: string}, accessExpiresAt: {type: string, format: date-time}, refreshExpiresAt: {type: string, format: date-time}, user: {$ref: '#/components/schemas/User'}}}}}}
