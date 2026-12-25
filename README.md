@@ -68,6 +68,13 @@ JURIONA_DATABASE_URL="$JURIONA_DATABASE_URL" \
   go run ./cmd/juriona-admin -email admin@example.com -password 'CHANGE_ME_ADMIN_PASSWORD'
 ```
 
+使用 Docker Compose 自动生成的数据库密码时，在 Compose 网络内运行 bootstrap 命令，容器会读取 secrets 卷中的密码文件：
+
+```bash
+docker compose run --rm --entrypoint /usr/local/bin/juriona-admin api \
+  -email admin@example.com -password 'CHANGE_ME_ADMIN_PASSWORD'
+```
+
 管理员邀请接口为 `POST /api/v1/admin/invitations`。
 
 ## Docker Compose
@@ -100,7 +107,7 @@ Compose 默认 API 地址为 `http://localhost:9852`，健康检查为 `/healthz
 - 时间使用 RFC 3339；日期使用 `YYYY-MM-DD`；金额接口预留为字符串，不使用浮点数。
 - 列表响应使用 `{items, total?, nextCursor?}`。
 - 附件上传为 `multipart/form-data`，下载接口每次重新鉴权并使用 `Cache-Control: no-store`。
-- AI SSE 事件：`run.started`、`reasoning.delta`、`message.delta`、`run.completed`、`run.failed`。
+- AI SSE 事件：`run.started`、`agent.event`、`reasoning.delta`、`message.delta`、`run.completed`。流结束后请查询运行详情确认成功、失败或取消。
 - 案件材料外发必须使用明确确认字段；`approved_documents` 仅允许使用当前授权且扫描通过的文档。
 
 ## 尚未完成的生产门槛

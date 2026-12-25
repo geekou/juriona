@@ -256,12 +256,24 @@ func (a *API) apiDocs(w http.ResponseWriter, r *http.Request) {
 func (a *API) requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := r.Header.Get("X-Request-ID")
-		if requestID == "" {
+		if !validRequestID(requestID) {
 			requestID = uuid.NewString()
 		}
 		w.Header().Set("X-Request-ID", requestID)
 		next.ServeHTTP(w, r.WithContext(a.withLogger(context.WithValue(r.Context(), requestIDKey, requestID))))
 	})
+}
+
+func validRequestID(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for _, character := range value {
+		if character < 0x20 || character == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 const requestIDKey contextKey = "juriona.request_id"
@@ -374,16 +386,22 @@ func (a *API) audit(ctx context.Context, actorID *uuid.UUID, action, resourceTyp
 func (a *API) canAccessCase(ctx context.Context, userID, caseID uuid.UUID) (bool, error) {
 	var allowed bool
 	err := a.DB.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM cases WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL
+		SELECT 1 FROM cases c JOIN users u ON u.id=c.owner_id WHERE c.id = $1 AND c.owner_id = $2 AND c.deleted_at IS NULL AND u.status='active'
 		UNION ALL
-		SELECT 1 FROM case_collaborations cc JOIN cases c ON c.id=cc.case_id AND c.deleted_at IS NULL WHERE cc.case_id = $1 AND cc.user_id = $2 AND cc.revoked_at IS NULL
+		SELECT 1 FROM case_collaborations cc JOIN cases c ON c.id=cc.case_id AND c.deleted_at IS NULL JOIN users u ON u.id=cc.user_id AND u.status='active' WHERE cc.case_id = $1 AND cc.user_id = $2 AND cc.revoked_at IS NULL
 	)`, caseID, userID).Scan(&allowed)
 	return allowed, err
 }
 
+func (a *API) isUserActive(ctx context.Context, userID uuid.UUID) (bool, error) {
+	var active bool
+	err := a.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND status='active')`, userID).Scan(&active)
+	return active, err
+}
+
 func (a *API) isCaseOwner(ctx context.Context, userID, caseID uuid.UUID) (bool, error) {
 	var owner bool
-	err := a.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cases WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL)`, caseID, userID).Scan(&owner)
+	err := a.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cases c JOIN users u ON u.id=c.owner_id WHERE c.id = $1 AND c.owner_id = $2 AND c.deleted_at IS NULL AND u.status='active')`, caseID, userID).Scan(&owner)
 	return owner, err
 }
 
@@ -528,6 +546,55 @@ func validateAIBaseURL(value, environment string) error {
 	}
 	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast()) {
 		return fmt.Errorf("baseUrl cannot target a private network address")
+	}
+	if err := rejectPrivateHost(host); err != nil {
+		return fmt.Errorf("baseUrl is not reachable as a public host")
+	}
+	return nil
+}
+
+func externalHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if err := rejectPrivateHost(host); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, address)
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			return rejectPrivateHost(req.URL.Hostname())
+		},
+	}
+}
+
+func rejectPrivateHost(host string) error {
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return fmt.Errorf("external request cannot target localhost")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("external request cannot target a private network address")
+		}
+		return nil
+	}
+	addresses, err := net.LookupIP(host)
+	if err != nil {
+		return err
+	}
+	for _, address := range addresses {
+		if address.IsLoopback() || address.IsPrivate() || address.IsLinkLocalUnicast() || address.IsUnspecified() || address.IsMulticast() {
+			return fmt.Errorf("external request resolves to a private network address")
+		}
 	}
 	return nil
 }

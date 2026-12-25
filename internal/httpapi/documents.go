@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +20,11 @@ import (
 
 func (a *API) listDocuments(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
@@ -55,7 +61,11 @@ func (a *API) listDocuments(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) uploadDocument(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
@@ -176,7 +186,11 @@ func (a *API) getDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caseID, err := a.documentCaseID(r, documentID)
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	var ownerID uuid.UUID
@@ -199,7 +213,11 @@ func (a *API) updateDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caseID, err := a.documentCaseID(r, documentID)
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
@@ -225,7 +243,15 @@ func (a *API) updateDocument(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or shared")
 		return
 	}
-	result, err := a.DB.Exec(r.Context(), `UPDATE documents SET title=COALESCE($1,title),visibility=COALESCE($2,visibility),download_allowed=COALESCE($3,download_allowed),updated_at=now() WHERE id=$4 AND owner_id=$5 AND deleted_at IS NULL`, input.Title, input.Visibility, input.DownloadAllowed, documentID, user.ID)
+	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "title cannot be empty")
+		return
+	}
+	var title any
+	if input.Title != nil {
+		title = strings.TrimSpace(*input.Title)
+	}
+	result, err := a.DB.Exec(r.Context(), `UPDATE documents SET title=COALESCE($1,title),visibility=COALESCE($2,visibility),download_allowed=COALESCE($3,download_allowed),updated_at=now() WHERE id=$4 AND owner_id=$5 AND deleted_at IS NULL`, title, input.Visibility, input.DownloadAllowed, documentID, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -245,7 +271,11 @@ func (a *API) uploadDocumentVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caseID, err := a.documentCaseID(r, documentID)
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
@@ -349,15 +379,19 @@ func (a *API) downloadDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caseID, err := a.documentCaseID(r, documentID)
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
 	var storageKey, filename, contentType string
 	var ownerID uuid.UUID
 	var visibility, scanStatus string
-	var downloadAllowed bool
-	err = a.DB.QueryRow(r.Context(), `SELECT d.owner_id,d.visibility,d.download_allowed,v.storage_key,v.original_filename,v.content_type,v.scan_status FROM documents d JOIN LATERAL (SELECT * FROM document_versions WHERE document_id=d.id ORDER BY version_number DESC LIMIT 1) v ON true WHERE d.id=$1 AND d.deleted_at IS NULL`, documentID).Scan(&ownerID, &visibility, &downloadAllowed, &storageKey, &filename, &contentType, &scanStatus)
+	var downloadAllowed, collaboratorCanDownload bool
+	err = a.DB.QueryRow(r.Context(), `SELECT d.owner_id,d.visibility,d.download_allowed,coalesce(cc.can_download_documents,false),v.storage_key,v.original_filename,v.content_type,v.scan_status FROM documents d LEFT JOIN case_collaborations cc ON cc.case_id=d.case_id AND cc.user_id=$2 AND cc.revoked_at IS NULL JOIN LATERAL (SELECT * FROM document_versions WHERE document_id=d.id ORDER BY version_number DESC LIMIT 1) v ON true WHERE d.id=$1 AND d.deleted_at IS NULL`, documentID, user.ID).Scan(&ownerID, &visibility, &downloadAllowed, &collaboratorCanDownload, &storageKey, &filename, &contentType, &scanStatus)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
 		return
@@ -367,7 +401,8 @@ func (a *API) downloadDocument(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, ownerErr)
 		return
 	}
-	if scanStatus != "passed" || (!caseOwner && ownerID != user.ID && (visibility != "shared" || !downloadAllowed)) {
+	canDownload := ownerID == user.ID || (visibility == "shared" && (caseOwner || (downloadAllowed && collaboratorCanDownload)))
+	if scanStatus != "passed" || !canDownload {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "document download is not allowed")
 		return
 	}
@@ -388,6 +423,22 @@ func (a *API) downloadDocument(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, filename, time.Time{}, file)
 }
 
+func (a *API) canUseDocument(ctx context.Context, userID, caseID, ownerID uuid.UUID, visibility string, downloadAllowed bool) (bool, error) {
+	if ownerID == userID {
+		return true, nil
+	}
+	if visibility != "shared" {
+		return false, nil
+	}
+	var allowed bool
+	err := a.DB.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM cases WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL
+		UNION ALL
+		SELECT 1 FROM case_collaborations WHERE case_id=$1 AND user_id=$2 AND revoked_at IS NULL AND $3::boolean = true AND can_download_documents=true
+	)`, caseID, userID, downloadAllowed).Scan(&allowed)
+	return allowed, err
+}
+
 func (a *API) documentCaseID(r *http.Request, documentID uuid.UUID) (uuid.UUID, error) {
 	var caseID uuid.UUID
 	err := a.DB.QueryRow(r.Context(), `SELECT case_id FROM documents WHERE id=$1 AND deleted_at IS NULL`, documentID).Scan(&caseID)
@@ -395,7 +446,7 @@ func (a *API) documentCaseID(r *http.Request, documentID uuid.UUID) (uuid.UUID, 
 }
 
 func urlPathEscape(value string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(value, " ", "%20"), "#", "%23")
+	return url.PathEscape(value)
 }
 
 func safeFilename(value string) string {

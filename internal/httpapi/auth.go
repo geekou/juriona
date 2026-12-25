@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"net/http"
+	stdmail "net/mail"
 	"strings"
 	"time"
 
@@ -43,12 +44,12 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 	var passwordHash string
 	err := a.DB.QueryRow(r.Context(), `SELECT id, email, display_name, role, status, password_hash FROM users WHERE lower(email) = lower($1)`, strings.TrimSpace(request.Email)).Scan(
 		&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &passwordHash)
-	if err == pgx.ErrNoRows || user.Status != "active" || !security.VerifyPassword(request.Password, passwordHash) {
-		writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "email or password is incorrect")
+	if err != nil && err != pgx.ErrNoRows {
+		writeServerError(w, r, err)
 		return
 	}
-	if err != nil {
-		writeServerError(w, r, err)
+	if err == pgx.ErrNoRows || user.Status != "active" || !security.VerifyPassword(request.Password, passwordHash) {
+		writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "email or password is incorrect")
 		return
 	}
 	response, err := a.createSession(r, user)
@@ -152,8 +153,19 @@ func (a *API) logout(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) register(w http.ResponseWriter, r *http.Request) {
 	var request registerRequest
-	if err := decodeJSON(r, &request); err != nil || request.InvitationToken == "" || request.Email == "" || request.DisplayName == "" || request.Password == "" {
+	if err := decodeJSON(r, &request); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invitationToken, email, displayName and password are required")
+		return
+	}
+	request.Email = strings.TrimSpace(request.Email)
+	request.DisplayName = strings.TrimSpace(request.DisplayName)
+	if request.InvitationToken == "" || request.Email == "" || request.DisplayName == "" || request.Password == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invitationToken, email, displayName and password are required")
+		return
+	}
+	parsedEmail, emailErr := stdmail.ParseAddress(request.Email)
+	if emailErr != nil || parsedEmail.Address != request.Email {
+		writeError(w, r, http.StatusBadRequest, "INVALID_MAIL_ADDRESS", "email must be a single mailbox address")
 		return
 	}
 	passwordHash, ok := security.HashPassword(request.Password)
@@ -174,12 +186,12 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVITATION_INVALID", "invitation is invalid or expired")
 		return
 	}
-	if !strings.EqualFold(invitationEmail, strings.TrimSpace(request.Email)) {
+	if !strings.EqualFold(invitationEmail, request.Email) {
 		writeError(w, r, http.StatusBadRequest, "INVITATION_EMAIL_MISMATCH", "email does not match invitation")
 		return
 	}
 	var user User
-	err = tx.QueryRow(r.Context(), `INSERT INTO users(email, display_name, password_hash, role) VALUES($1,$2,$3,'lawyer') RETURNING id, email, display_name, role, status`, strings.TrimSpace(request.Email), strings.TrimSpace(request.DisplayName), passwordHash).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status)
+	err = tx.QueryRow(r.Context(), `INSERT INTO users(email, display_name, password_hash, role) VALUES($1,$2,$3,'lawyer') RETURNING id, email, display_name, role, status`, request.Email, request.DisplayName, passwordHash).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status)
 	if err != nil {
 		if strings.Contains(err.Error(), "users_email_lower_idx") {
 			writeError(w, r, http.StatusConflict, "EMAIL_ALREADY_EXISTS", "email is already registered")

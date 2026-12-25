@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	stdmail "net/mail"
@@ -247,7 +248,11 @@ func (a *API) sendMailMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	recipients := append(append([]string{}, input.To...), input.Cc...)
 	auth := smtp.PlainAuth("", email, code, strings.Split(smtpAddr, ":")[0])
-	raw := []byte("From: " + email + "\r\nTo: " + strings.Join(input.To, ", ") + "\r\nSubject: " + input.Subject + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + input.Body + "\r\n")
+	ccHeader := ""
+	if len(input.Cc) > 0 {
+		ccHeader = "Cc: " + strings.Join(input.Cc, ", ") + "\r\n"
+	}
+	raw := []byte("From: " + email + "\r\nTo: " + strings.Join(input.To, ", ") + "\r\n" + ccHeader + "Subject: " + mime.QEncoding.Encode("UTF-8", input.Subject) + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + input.Body + "\r\n")
 	host := strings.Split(smtpAddr, ":")[0]
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 8 * time.Second}, "tcp", smtpAddr, &tls.Config{ServerName: host})
 	if err != nil {
@@ -303,7 +308,8 @@ func validateOutgoingMail(to, cc []string, subject string) error {
 		if strings.ContainsAny(value, "\r\n") {
 			return fmt.Errorf("recipient contains invalid header characters")
 		}
-		if _, err := stdmail.ParseAddress(strings.TrimSpace(value)); err != nil {
+		parsed, err := stdmail.ParseAddress(strings.TrimSpace(value))
+		if err != nil || parsed.Address != strings.TrimSpace(value) {
 			return fmt.Errorf("invalid recipient address")
 		}
 	}

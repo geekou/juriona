@@ -21,6 +21,15 @@ type caseInput struct {
 	PrivateNotes string `json:"privateNotes"`
 }
 
+type caseUpdateInput struct {
+	Title        *string `json:"title"`
+	Cause        *string `json:"cause"`
+	BusinessType *string `json:"businessType"`
+	Stage        *string `json:"stage"`
+	CourtName    *string `json:"courtName"`
+	PrivateNotes *string `json:"privateNotes"`
+}
+
 func (a *API) listCases(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -70,14 +79,14 @@ func (a *API) createCase(w http.ResponseWriter, r *http.Request) {
 	if input.BusinessType == "" {
 		input.BusinessType = "consultation"
 	}
-	if input.BusinessType != "litigation" && input.BusinessType != "consultation" && input.BusinessType != "preservation" && input.BusinessType != "filing" && input.BusinessType != "other" {
+	if !validCaseBusinessType(input.BusinessType) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_BUSINESS_TYPE", "businessType is invalid")
 		return
 	}
 	if input.Stage == "" {
 		input.Stage = "intake"
 	}
-	if input.Stage != "intake" && input.Stage != "preparation" && input.Stage != "trial" && input.Stage != "execution" && input.Stage != "closed" {
+	if !validCaseStage(input.Stage) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_STAGE", "stage is invalid")
 		return
 	}
@@ -93,7 +102,11 @@ func (a *API) createCase(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
@@ -119,13 +132,21 @@ func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) updateCase(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
-	var input caseInput
+	var input caseUpdateInput
 	if err := decodeJSON(r, &input); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid case body")
+		return
+	}
+	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "title cannot be empty")
 		return
 	}
 	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
@@ -133,7 +154,7 @@ func (a *API) updateCase(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	if !owner && input.PrivateNotes != "" {
+	if !owner && input.PrivateNotes != nil {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "private notes are only available to the owner")
 		return
 	}
@@ -141,7 +162,15 @@ func (a *API) updateCase(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "only the case owner can update case details")
 		return
 	}
-	result, err := a.DB.Exec(r.Context(), `UPDATE cases SET title=COALESCE(NULLIF($1,''),title), cause=COALESCE(NULLIF($2,''),cause), business_type=COALESCE(NULLIF($3,''),business_type), stage=COALESCE(NULLIF($4,''),stage), court_name=COALESCE(NULLIF($5,''),court_name), private_notes=CASE WHEN $6 IS NULL THEN private_notes ELSE $6 END, version=version+1, updated_at=now() WHERE id=$7 AND owner_id=$8 AND deleted_at IS NULL`, input.Title, input.Cause, input.BusinessType, input.Stage, input.CourtName, nullableString(input.PrivateNotes), caseID, user.ID)
+	if input.BusinessType != nil && !validCaseBusinessType(*input.BusinessType) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_BUSINESS_TYPE", "businessType is invalid")
+		return
+	}
+	if input.Stage != nil && !validCaseStage(*input.Stage) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_STAGE", "stage is invalid")
+		return
+	}
+	result, err := a.DB.Exec(r.Context(), `UPDATE cases SET title=COALESCE($1,title), cause=CASE WHEN $2::text IS NULL THEN cause ELSE $2 END, business_type=COALESCE($3,business_type), stage=COALESCE($4,stage), court_name=CASE WHEN $5::text IS NULL THEN court_name ELSE $5 END, private_notes=CASE WHEN $6::text IS NULL THEN private_notes ELSE $6 END, version=version+1, updated_at=now() WHERE id=$7 AND owner_id=$8 AND deleted_at IS NULL`, nullableTrimmed(input.Title), nullableTrimmed(input.Cause), nullableTrimmed(input.BusinessType), nullableTrimmed(input.Stage), nullableTrimmed(input.CourtName), nullableTrimmed(input.PrivateNotes), caseID, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -159,6 +188,21 @@ func nullableString(value string) any {
 		return nil
 	}
 	return value
+}
+
+func nullableTrimmed(value *string) any {
+	if value == nil {
+		return nil
+	}
+	return strings.TrimSpace(*value)
+}
+
+func validCaseBusinessType(value string) bool {
+	return value == "litigation" || value == "consultation" || value == "preservation" || value == "filing" || value == "other"
+}
+
+func validCaseStage(value string) bool {
+	return value == "intake" || value == "preparation" || value == "trial" || value == "execution" || value == "closed"
 }
 
 func (a *API) closeCase(w http.ResponseWriter, r *http.Request) {
@@ -192,7 +236,11 @@ func (a *API) closeCase(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) listCollaborators(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	rows, err := a.DB.Query(r.Context(), `SELECT cc.user_id,u.email,u.display_name,cc.can_download_documents,cc.granted_at FROM case_collaborations cc JOIN users u ON u.id=cc.user_id WHERE cc.case_id=$1 AND cc.revoked_at IS NULL ORDER BY cc.granted_at`, caseID)
@@ -317,7 +365,11 @@ type partyInput struct {
 
 func (a *API) listParties(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	rows, err := a.DB.Query(r.Context(), `SELECT id,name,party_role,client_id,necessary_fields,created_at,updated_at FROM case_parties WHERE case_id=$1 ORDER BY created_at`, caseID)
@@ -349,7 +401,11 @@ func (a *API) listParties(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) createParty(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	var input partyInput
@@ -384,7 +440,11 @@ func (a *API) createParty(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) updateParty(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	partyID, err := uuid.Parse(chi.URLParam(r, "partyID"))

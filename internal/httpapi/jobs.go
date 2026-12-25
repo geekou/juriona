@@ -140,24 +140,36 @@ func (a *API) runJob(ctx context.Context, jobID, leaseToken uuid.UUID, kind stri
 		err = a.runFileScanJob(workCtx, payload)
 	case "document_ocr":
 		err = a.runDocumentOCRJob(workCtx, payload)
+	case "ai_run":
+		err = a.runAIRunJob(workCtx, payload)
 	default:
 		err = fmt.Errorf("unknown job kind %q", kind)
 	}
-	finalCtx := workCtx
-	var finalCancel context.CancelFunc
-	if workCtx.Err() != nil {
-		finalCtx, finalCancel = context.WithTimeout(context.Background(), 10*time.Second)
-		defer finalCancel()
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer finalCancel()
+	// External jobs are completed transactionally by the resource status
+	// transition (migration 13). Never infer successful delivery from nil.
+	if kind == "ai_run" || kind == "document_ocr" || kind == "transcription" {
+		if err == nil {
+			err = errors.New("execution interrupted; check provider before retrying")
+		}
+		if e := a.finalizeExternalJob(finalCtx, jobID, leaseToken, kind, payload, err); e != nil {
+			a.Logger.Error("finalize external job", "job_id", jobID, "error", e)
+		}
+		return
 	}
 	if err != nil {
 		var status string
-		_ = a.DB.QueryRow(finalCtx, `UPDATE jobs SET status=CASE WHEN attempts<3 THEN 'queued' ELSE 'failed' END,error_message=$1,available_at=now()+interval '5 seconds' WHERE id=$2 AND lease_token=$3 RETURNING status`, err.Error(), jobID, leaseToken).Scan(&status)
+		if e := a.DB.QueryRow(finalCtx, `UPDATE jobs SET status=CASE WHEN attempts<3 THEN 'queued' ELSE 'failed' END,completed_at=CASE WHEN attempts>=3 THEN now() END,error_message=$1,available_at=now()+interval '5 seconds' WHERE id=$2 AND lease_token=$3 AND status='running' RETURNING status`, err.Error(), jobID, leaseToken).Scan(&status); e != nil {
+			if !errors.Is(e,pgx.ErrNoRows) { a.Logger.Error("finalize job", "job_id", jobID, "error", e) }
+			return
+		}
 		if status == "failed" {
 			a.markResourceJobFailed(finalCtx, kind, payload, err.Error())
 		}
 		return
 	}
-	_, _ = a.DB.Exec(finalCtx, `UPDATE jobs SET status='completed',completed_at=now() WHERE id=$1 AND lease_token=$2`, jobID, leaseToken)
+	_, _ = a.DB.Exec(finalCtx, `UPDATE jobs SET status='completed',completed_at=now() WHERE id=$1 AND lease_token=$2 AND status='running'`, jobID, leaseToken)
 }
 
 func (a *API) markResourceJobFailed(ctx context.Context, kind string, payload []byte, message string) {
@@ -168,13 +180,6 @@ func (a *API) markResourceJobFailed(ctx context.Context, kind string, payload []
 		}
 		if json.Unmarshal(payload, &value) == nil {
 			_, _ = a.DB.Exec(ctx, `UPDATE export_tasks SET status='failed',error_message=$1,completed_at=now() WHERE id=$2`, message, value.ExportID)
-		}
-	case "transcription":
-		var value struct {
-			TranscriptionID uuid.UUID `json:"transcriptionId"`
-		}
-		if json.Unmarshal(payload, &value) == nil {
-			_, _ = a.DB.Exec(ctx, `UPDATE transcriptions SET status='failed',error_message=$1,updated_at=now() WHERE id=$2`, message, value.TranscriptionID)
 		}
 	case "backup":
 		var value struct {
@@ -198,14 +203,100 @@ func (a *API) markResourceJobFailed(ctx context.Context, kind string, payload []
 			_, _ = a.DB.Exec(ctx, `UPDATE file_scans SET status='failed',result=$1,completed_at=now() WHERE document_version_id=$2`, message, value.VersionID)
 			_, _ = a.DB.Exec(ctx, `UPDATE document_versions SET scan_status='failed' WHERE id=$1`, value.VersionID)
 		}
+	}
+}
+
+// Normal completions, cancellations and explicit failures have already released
+// the lease. Only an interrupted or malformed job can still own it here.
+func (a *API) finalizeExternalJob(ctx context.Context, id, lease uuid.UUID, kind string, payload []byte, cause error) error {
+	var target struct { RunID, JobID, TranscriptionID uuid.UUID }
+	_ = json.Unmarshal(payload,&target)
+	var resource uuid.UUID
+	var query string
+	switch kind {
+	case "ai_run":
+		resource,query=target.RunID,`UPDATE ai_runs SET status='failed',completed_at=now(),error_code='AI_INTERRUPTED',error_message=$1`
 	case "document_ocr":
-		var value struct {
-			JobID uuid.UUID `json:"jobId"`
+		resource,query=target.JobID,`UPDATE document_ai_jobs SET status='failed',completed_at=now(),error_message=$1`
+	case "transcription":
+		resource,query=target.TranscriptionID,`UPDATE transcriptions SET status='failed',updated_at=now(),error_message=$1`
+	default: return fmt.Errorf("unknown external job %q",kind)
+	}
+	_,err:=a.DB.Exec(ctx,query+` WHERE id=$2 AND status IN ('queued','running') AND EXISTS (SELECT FROM jobs WHERE id=$3 AND lease_token=$4 AND status='running')`, cause.Error(),resource,id,lease)
+	if err!=nil{return err}
+	_,err=a.DB.Exec(ctx,`UPDATE jobs SET status='failed',completed_at=now(),error_message=$1,lease_token=NULL,locked_at=NULL WHERE id=$2 AND lease_token=$3 AND status='running'`,cause.Error(),id,lease)
+	return err
+}
+
+func (a *API) runAIRunJob(ctx context.Context, payload []byte) error {
+	var input struct {
+		RunID uuid.UUID `json:"runId"`
+	}
+	if err := json.Unmarshal(payload, &input); err != nil || input.RunID == uuid.Nil {
+		return fmt.Errorf("invalid AI run job payload")
+	}
+	var sessionID, userID uuid.UUID
+	var caseID *uuid.UUID
+	var status, agentMode, externalScope, modelName string
+	var accessSnapshot []byte
+	if err := a.DB.QueryRow(ctx, `SELECT session_id,user_id,case_id,status,agent_mode,external_scope,model,access_snapshot FROM ai_runs WHERE id=$1`, input.RunID).Scan(&sessionID, &userID, &caseID, &status, &agentMode, &externalScope, &modelName, &accessSnapshot); err != nil {
+		return err
+	}
+	if status == "running" {
+		return errors.New("previous AI execution interrupted; check provider before retrying")
+	}
+	if status != "queued" {
+		return nil
+	}
+	var stillQueued bool
+	if err := a.DB.QueryRow(ctx, `UPDATE ai_runs SET status='running',started_at=now() WHERE id=$1 AND status='queued' RETURNING true`, input.RunID).Scan(&stillQueued); err != nil {
+		if err == pgx.ErrNoRows {
+			return nil
 		}
-		if json.Unmarshal(payload, &value) == nil {
-			_, _ = a.DB.Exec(ctx, `UPDATE document_ai_jobs SET status='failed',error_message=$1,completed_at=now() WHERE id=$2`, message, value.JobID)
+		return err
+	}
+	active, err := a.isUserActive(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if !active {
+		a.finishAIRun(ctx, input.RunID, "ACCOUNT_DISABLED", "the account is disabled")
+		return nil
+	}
+	var user User
+	if err := a.DB.QueryRow(ctx, `SELECT id,email,display_name,role,status FROM users WHERE id=$1`, userID).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status); err != nil {
+		return err
+	}
+	var snapshot struct {
+		Documents []approvedDocument `json:"documents"`
+		Thinking  string             `json:"thinking"`
+	}
+	if err := json.Unmarshal(accessSnapshot, &snapshot); err != nil {
+		return fmt.Errorf("invalid AI access snapshot: %w", err)
+	}
+	files := make([]runtimeFile, 0, len(snapshot.Documents))
+	for _, document := range snapshot.Documents {
+		var valid bool
+		if err := a.DB.QueryRow(ctx,`SELECT EXISTS(SELECT FROM documents d JOIN document_versions v ON v.document_id=d.id JOIN ai_external_files f ON f.document_version_id=v.id WHERE d.id=$1 AND d.case_id=$2 AND d.owner_id=$3 AND d.deleted_at IS NULL AND v.id=$4 AND v.scan_status='passed' AND f.provider='deepseek' AND f.user_id=$3 AND f.provider_file_id=$5 AND f.deleted_at IS NULL AND (f.expires_at IS NULL OR f.expires_at>now()))`,document.DocumentID,caseID,userID,document.VersionID,document.ProviderFileID).Scan(&valid);err!=nil{return err}
+		if !valid { a.finishAIRun(ctx,input.RunID,"AI_DOCUMENT_SCOPE_INVALID","approved document is no longer available"); return nil }
+		files = append(files, runtimeFile{ProviderID: document.ProviderFileID, Filename: document.Filename})
+	}
+	var message string
+	if err := a.DB.QueryRow(ctx, `SELECT content FROM ai_messages WHERE run_id=$1 AND role='user' ORDER BY created_at LIMIT 1`, input.RunID).Scan(&message); err != nil {
+		return err
+	}
+	if caseID != nil {
+		allowed, accessErr := a.canAccessCase(ctx, userID, *caseID)
+		if accessErr != nil {
+			return accessErr
+		}
+		if !allowed {
+			a.finishAIRun(ctx, input.RunID, "CASE_ACCESS_REVOKED", "case access was revoked before the AI run started")
+			return nil
 		}
 	}
+	a.runAgentRuntime(ctx, input.RunID, sessionID, user, caseID, aiRunInput{Message: message, Thinking: snapshot.Thinking, AgentMode: agentMode, ExternalScope: externalScope, Model: modelName}, files)
+	return nil
 }
 
 func (a *API) cleanupExpiredExternalFiles(ctx context.Context) error {
@@ -232,7 +323,7 @@ func (a *API) cleanupExpiredExternalFiles(ctx context.Context) error {
 			continue
 		}
 		request.Header.Set("Authorization", "Bearer "+apiKey)
-		response, err := (&http.Client{Timeout: 15 * time.Second}).Do(request)
+		response, err := externalHTTPClient(15 * time.Second).Do(request)
 		if err != nil {
 			continue
 		}
@@ -493,9 +584,12 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 			if e := rows.Scan(&id, &caseID, &entryType, &amount, &currency, &date, &category, &description); e != nil {
 				return e
 			}
-			if e := writer.Write([]string{id.String(), caseID, entryType, formatAmountMinor(amount), currency, date.Format("2006-01-02"), category, description}); e != nil {
+			if e := writer.Write([]string{id.String(), csvSafeField(caseID), csvSafeField(entryType), formatAmountMinor(amount), csvSafeField(currency), date.Format("2006-01-02"), csvSafeField(category), csvSafeField(description)}); e != nil {
 				return e
 			}
+		}
+		if e := rows.Err(); e != nil {
+			return e
 		}
 	default:
 		if err := writer.Write([]string{"id", "title", "status", "updated_at"}); err != nil {
@@ -520,9 +614,12 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 			if e := rows.Scan(&id, &title, &status, &updated); e != nil {
 				return e
 			}
-			if e := writer.Write([]string{id.String(), title, status, updated.Format(time.RFC3339)}); e != nil {
+			if e := writer.Write([]string{id.String(), csvSafeField(title), csvSafeField(status), updated.Format(time.RFC3339)}); e != nil {
 				return e
 			}
+		}
+		if e := rows.Err(); e != nil {
+			return e
 		}
 	}
 	writer.Flush()
@@ -800,6 +897,10 @@ func (a *API) saveTranscription(w http.ResponseWriter, r *http.Request) {
 		} else {
 			_, err = tx.Exec(r.Context(), `UPDATE calendar_events SET description=COALESCE(description,'')||E'\\n'||$1,updated_at=now() WHERE id=$2`, transcript, *input.EventID)
 		}
+		if err != nil {
+			writeServerError(w, r, err)
+			return
+		}
 	}
 	if input.CaseID != nil {
 		_, err = tx.Exec(r.Context(), `INSERT INTO case_matters(case_id,matter_type,status,title,owner_id,transcript,transcription_id) VALUES($1,'other','completed','语音转写',$2,$3,$4) ON CONFLICT (case_id,transcription_id) WHERE transcription_id IS NOT NULL DO UPDATE SET transcript=EXCLUDED.transcript,status='completed',updated_at=now()`, *input.CaseID, user.ID, transcript, id)
@@ -829,6 +930,14 @@ func (a *API) runTranscriptionJob(ctx context.Context, payload []byte) error {
 	var storageKey, provider, status string
 	if err := a.DB.QueryRow(ctx, `SELECT owner_id,case_id,audio_storage_key,provider,status FROM transcriptions WHERE id=$1`, input.TranscriptionID).Scan(&ownerID, &caseID, &storageKey, &provider, &status); err != nil {
 		return err
+	}
+	active, activeErr := a.isUserActive(ctx, ownerID)
+	if activeErr != nil {
+		return activeErr
+	}
+	if !active {
+		_, _ = a.DB.Exec(ctx, `UPDATE transcriptions SET status='failed',error_message='the account is disabled',updated_at=now() WHERE id=$1`, input.TranscriptionID)
+		return nil
 	}
 	if status != "queued" {
 		return nil
@@ -890,7 +999,7 @@ func (a *API) runTranscriptionJob(ctx context.Context, payload []byte) error {
 		_, _ = a.DB.Exec(ctx, `UPDATE transcriptions SET status='failed',error_message=$1,updated_at=now() WHERE id=$2`, err.Error(), input.TranscriptionID)
 		return err
 	}
-	_, err = a.DB.Exec(ctx, `UPDATE transcriptions SET status='completed',transcript=$1,external_sent=true,error_message=NULL,updated_at=now() WHERE id=$2`, result.Text, input.TranscriptionID)
+	_, err = a.DB.Exec(ctx, `UPDATE transcriptions SET status='completed',transcript=$1,external_sent=true,error_message=NULL,updated_at=now() WHERE id=$2 AND status='running'`, result.Text, input.TranscriptionID)
 	return err
 }
 

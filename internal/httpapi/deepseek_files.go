@@ -71,6 +71,15 @@ func (a *API) uploadDeepSeekFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
 		return
 	}
+	active, activeErr := a.isUserActive(r.Context(), user.ID)
+	if activeErr != nil {
+		writeServerError(w, r, activeErr)
+		return
+	}
+	if !active {
+		writeError(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "account is disabled")
+		return
+	}
 	if ok, e := a.isCaseOwner(r.Context(), user.ID, caseID); e != nil {
 		writeServerError(w, r, e)
 		return
@@ -141,7 +150,7 @@ func uploadDeepSeekMultipart(ctx context.Context, endpoint, key, purpose, filena
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	client := &http.Client{Timeout: 2 * time.Minute}
+	client := externalHTTPClient(2 * time.Minute)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -215,7 +224,7 @@ func (a *API) deleteExternalFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		request.Header.Set("Authorization", "Bearer "+apiKey)
-		response, requestErr := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+		response, requestErr := externalHTTPClient(30 * time.Second).Do(request)
 		if requestErr != nil {
 			writeError(w, r, http.StatusBadGateway, "DEEPSEEK_FILES_FAILED", requestErr.Error())
 			return
@@ -289,6 +298,15 @@ func (a *API) ocrDocument(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
 		return
 	}
+	active, activeErr := a.isUserActive(r.Context(), user.ID)
+	if activeErr != nil {
+		writeServerError(w, r, activeErr)
+		return
+	}
+	if !active {
+		writeError(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "account is disabled")
+		return
+	}
 	if !a.caseAccessForOwnerOrCollaborator(r, user.ID, caseID) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
 		return
@@ -337,6 +355,14 @@ func (a *API) runDocumentOCRJob(ctx context.Context, payload []byte) error {
 	if err := a.DB.QueryRow(ctx, `SELECT j.owner_id,j.document_id,j.document_version_id,d.case_id,j.purpose,v.storage_key,v.original_filename,v.scan_status,j.status FROM document_ai_jobs j JOIN document_versions v ON v.id=j.document_version_id JOIN documents d ON d.id=j.document_id WHERE j.id=$1`, input.JobID).Scan(&ownerID, &documentID, &versionID, &caseID, &purpose, &storageKey, &filename, &scanStatus, &jobStatus); err != nil {
 		return err
 	}
+	active, activeErr := a.isUserActive(ctx, ownerID)
+	if activeErr != nil {
+		return activeErr
+	}
+	if !active {
+		_, _ = a.DB.Exec(ctx, `UPDATE document_ai_jobs SET status='failed',error_message='the account is disabled',completed_at=now() WHERE id=$1`, input.JobID)
+		return nil
+	}
 	if jobStatus != "queued" {
 		return nil
 	}
@@ -362,7 +388,10 @@ func (a *API) runDocumentOCRJob(ctx context.Context, payload []byte) error {
 		return fmt.Errorf("%s", message)
 	}
 	baseURL, key, err := a.deepSeekCredential(ctx, ownerID)
-	if err != nil {
+	if err != nil || key == "" {
+		if err == nil {
+			err = fmt.Errorf("DeepSeek credential is not configured")
+		}
 		return err
 	}
 	allowed, accessErr = a.canAccessCase(ctx, ownerID, caseID)
@@ -388,7 +417,7 @@ func (a *API) runDocumentOCRJob(ctx context.Context, payload []byte) error {
 		_, _ = a.DB.Exec(ctx, `UPDATE document_ai_jobs SET status='failed',error_message=$1,completed_at=now() WHERE id=$2`, err.Error(), input.JobID)
 		return err
 	}
-	_, err = a.DB.Exec(ctx, `UPDATE document_ai_jobs SET status='completed',result=$1,completed_at=now() WHERE id=$2`, result, input.JobID)
+	_, err = a.DB.Exec(ctx, `UPDATE document_ai_jobs SET status='completed',result=$1,completed_at=now() WHERE id=$2 AND status='running'`, result, input.JobID)
 	return err
 }
 
@@ -414,7 +443,7 @@ func callDeepSeekOCR(ctx context.Context, endpoint, key, purpose, filename strin
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := (&http.Client{Timeout: 3 * time.Minute}).Do(req)
+	resp, err := externalHTTPClient(3 * time.Minute).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +474,7 @@ func callDeepSeekASR(ctx context.Context, endpoint, key, filename string, reader
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
-	response, err := (&http.Client{Timeout: 10 * time.Minute}).Do(request)
+	response, err := externalHTTPClient(10 * time.Minute).Do(request)
 	if err != nil {
 		return deepSeekASRResponse{}, err
 	}

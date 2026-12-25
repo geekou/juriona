@@ -14,10 +14,11 @@ out/
 *.dll
 *.so
 *.dylib
-juriona-api
-juriona-worker
-juriona-migrate
-juriona-admin
+/juriona-api
+/juriona-worker
+/juriona-migrate
+/juriona-admin
+/juriona-init-secrets
 
 # Local application data
 data/

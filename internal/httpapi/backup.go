@@ -92,7 +92,7 @@ func (a *API) getBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "backup not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": status, "databaseDumpPath": dbPath, "attachmentArchivePath": attachmentPath, "manifestPath": manifest, "sha256": sha, "errorMessage": errorMessage, "createdAt": created, "completedAt": completed})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": status, "artifactsReady": status == "succeeded" && dbPath != "" && attachmentPath != "" && manifest != "", "sha256": sha, "errorMessage": errorMessage, "createdAt": created, "completedAt": completed})
 }
 
 func (a *API) createRestore(w http.ResponseWriter, r *http.Request) {
@@ -240,6 +240,12 @@ func (a *API) runBackupJob(ctx context.Context, payload []byte) error {
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
+	completed := false
+	defer func() {
+		if !completed {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	dataKey := make([]byte, 32)
 	if _, err := rand.Read(dataKey); err != nil {
 		return err
@@ -314,6 +320,9 @@ func (a *API) runBackupJob(ctx context.Context, payload []byte) error {
 		return err
 	}
 	_, err = a.DB.Exec(ctx, `UPDATE backup_runs SET status='succeeded',database_dump_path=$1,attachment_archive_path=$2,manifest_path=$3,sha256=$4,encrypted_data_key=$5,encryption_key_version=$6,completed_at=now() WHERE id=$7`, dbDump, archive, manifestPath, hash, sealedKey, keyVersion, input.BackupID)
+	if err == nil {
+		completed = true
+	}
 	return err
 }
 

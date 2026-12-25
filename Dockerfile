@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 go build -o /out/juriona-init-secrets ./cmd/juriona-init-secre
 # The PostgreSQL client tools are required by the backup and isolated restore
 # jobs. postgres:17-alpine also keeps the runtime aligned with Compose's DB.
 FROM postgres:17-alpine
-RUN addgroup -S juriona && adduser -S -G juriona juriona
+RUN addgroup -S juriona && adduser -S -G juriona juriona && addgroup postgres juriona
 WORKDIR /app
 COPY --from=build /out/juriona-api /usr/local/bin/juriona-api
 COPY --from=build /out/juriona-worker /usr/local/bin/juriona-worker

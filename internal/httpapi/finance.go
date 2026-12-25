@@ -202,6 +202,10 @@ func (a *API) financeSummary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", "to must be YYYY-MM-DD")
 		return
 	}
+	if from > to {
+		writeError(w, r, http.StatusBadRequest, "INVALID_DATE_RANGE", "from must not be after to")
+		return
+	}
 	var income, expense int64
 	err := a.DB.QueryRow(r.Context(), `SELECT COALESCE(SUM(amount_minor) FILTER(WHERE entry_type='income'),0),COALESCE(SUM(amount_minor) FILTER(WHERE entry_type='expense'),0) FROM financial_entries WHERE owner_id=$1 AND deleted_at IS NULL AND occurred_on BETWEEN $2::date AND $3::date AND currency='CNY'`, user.ID, from, to).Scan(&income, &expense)
 	if err != nil {
@@ -1014,4 +1018,11 @@ func formatAmountMinor(value int64) string {
 		return fmt.Sprintf("-%d.%02d", value/100, value%100)
 	}
 	return fmt.Sprintf("%d.%02d", value/100, value%100)
+}
+
+func csvSafeField(value string) string {
+	if value != "" && strings.ContainsRune("=+-@", rune(value[0])) {
+		return "'" + value
+	}
+	return value
 }

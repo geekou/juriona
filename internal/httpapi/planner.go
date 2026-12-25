@@ -28,7 +28,7 @@ func (a *API) listEvents(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.DB.Query(r.Context(), `
 		SELECT e.id,e.owner_id,e.case_id,e.title,coalesce(e.description,''),e.starts_at,e.ends_at,e.due_date,e.visibility,e.status,e.created_at,e.updated_at
 		FROM calendar_events e LEFT JOIN case_collaborations cc ON cc.case_id=e.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL
-		WHERE e.owner_id=$1 OR (e.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=e.case_id AND c.owner_id=$1))) ORDER BY coalesce(e.due_date, e.starts_at::date), e.starts_at LIMIT 200`, user.ID)
+		WHERE (e.owner_id=$1 AND (e.case_id IS NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=e.case_id AND c.deleted_at IS NULL))) OR (e.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=e.case_id AND c.owner_id=$1 AND c.deleted_at IS NULL))) ORDER BY coalesce(e.due_date, e.starts_at::date), e.starts_at LIMIT 200`, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -86,6 +86,10 @@ func (a *API) createEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
 	}
+	if startsAt != nil && endsAt != nil && endsAt.Before(*startsAt) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_TIME_RANGE", "endsAt must not be before startsAt")
+		return
+	}
 	dueDate, err := parseDate(input.DueDate)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", err.Error())
@@ -116,7 +120,8 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 	var resourceOwner uuid.UUID
 	var caseID *uuid.UUID
 	var visibility string
-	if err := a.DB.QueryRow(r.Context(), `SELECT owner_id,case_id,visibility FROM calendar_events WHERE id=$1`, eventID).Scan(&resourceOwner, &caseID, &visibility); err != nil {
+	var currentStartsAt, currentEndsAt *time.Time
+	if err := a.DB.QueryRow(r.Context(), `SELECT owner_id,case_id,visibility,starts_at,ends_at FROM calendar_events WHERE id=$1`, eventID).Scan(&resourceOwner, &caseID, &visibility, &currentStartsAt, &currentEndsAt); err != nil {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "event not found")
 		return
 	}
@@ -125,6 +130,10 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "event not found")
 			return
 		}
+	}
+	if caseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *caseID) {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "event not found")
+		return
 	}
 	if input.Visibility != "" && !validPlannerVisibility(input.Visibility) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or collaborative")
@@ -149,6 +158,17 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", err.Error())
 		return
 	}
+	effectiveStartsAt, effectiveEndsAt := currentStartsAt, currentEndsAt
+	if startsAt != nil {
+		effectiveStartsAt = startsAt
+	}
+	if endsAt != nil {
+		effectiveEndsAt = endsAt
+	}
+	if effectiveStartsAt != nil && effectiveEndsAt != nil && effectiveEndsAt.Before(*effectiveStartsAt) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_TIME_RANGE", "endsAt must not be before startsAt")
+		return
+	}
 	var result pgconn.CommandTag
 	if resourceOwner == user.ID {
 		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),ends_at=COALESCE($4,ends_at),due_date=COALESCE($5,due_date),visibility=COALESCE(NULLIF($6,''),visibility),status=COALESCE(NULLIF($7,''),status),updated_at=now() WHERE id=$8 AND owner_id=$9`, input.Title, nullableString(input.Description), startsAt, endsAt, dueDate, input.Visibility, input.Status, eventID, user.ID)
@@ -169,7 +189,7 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	rows, err := a.DB.Query(r.Context(), `SELECT t.id,t.owner_id,t.case_id,t.title,coalesce(t.description,''),t.due_at,t.visibility,t.status,t.created_at,t.updated_at FROM tasks t LEFT JOIN case_collaborations cc ON cc.case_id=t.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE t.owner_id=$1 OR (t.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=t.case_id AND c.owner_id=$1))) ORDER BY t.due_at NULLS LAST,t.created_at DESC LIMIT 200`, user.ID)
+	rows, err := a.DB.Query(r.Context(), `SELECT t.id,t.owner_id,t.case_id,t.title,coalesce(t.description,''),t.due_at,t.visibility,t.status,t.created_at,t.updated_at FROM tasks t LEFT JOIN case_collaborations cc ON cc.case_id=t.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE (t.owner_id=$1 AND (t.case_id IS NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=t.case_id AND c.deleted_at IS NULL))) OR (t.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=t.case_id AND c.owner_id=$1 AND c.deleted_at IS NULL))) ORDER BY t.due_at NULLS LAST,t.created_at DESC LIMIT 200`, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -255,6 +275,10 @@ func (a *API) updateTask(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "task not found")
 			return
 		}
+	}
+	if caseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *caseID) {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "task not found")
+		return
 	}
 	if input.Visibility != "" && !validPlannerVisibility(input.Visibility) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_VISIBILITY", "visibility must be private or collaborative")

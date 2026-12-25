@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### API and background work
+
+- Queue AI runs for the worker and return both run and job IDs. Use account defaults for omitted thinking settings and persist the selected model for execution.
+- Return scan job IDs on document uploads. Track OCR and transcription outcomes, validate case links, and add migrations `00012` and `00013` for integrity constraints and worker results.
+- Support partial case and client updates. Tighten email, request ID, date range and calendar validation, and protect the last active administrator.
+- Update collaboration checks, mail draft handling and backup status reporting. Backup details expose `artifactsReady` instead of server paths.
+
+### Setup and documentation
+
+- Include the API, worker, migration and administrator command sources in Git. Update Compose secret initialization and document administrator bootstrap and local configuration.
+- Sync OpenAPI and the Flutter guide with current request fields, response IDs, SSE completion handling and administrator permissions. Add a PostgreSQL integration test for external job results.
+
 ## v0.2.0 - 2026-12-21
 
 ### Agent Runtime

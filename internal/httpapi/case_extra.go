@@ -19,7 +19,11 @@ type matterInput struct {
 
 func (a *API) listMatters(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	rows, err := a.DB.Query(r.Context(), `SELECT id,matter_type,status,title,coalesce(transcript,''),owner_id,due_date,created_at,updated_at FROM case_matters WHERE case_id=$1 ORDER BY due_date NULLS LAST,created_at`, caseID)
@@ -45,7 +49,11 @@ func (a *API) listMatters(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) createMatter(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
@@ -91,7 +99,11 @@ func (a *API) createMatter(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) updateMatter(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	matterID, err := uuid.Parse(chi.URLParam(r, "matterID"))
@@ -142,7 +154,11 @@ func (a *API) updateMatter(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) printCase(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
@@ -188,6 +204,24 @@ func (a *API) createConflictCheck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "names is required")
 		return
 	}
+	cleanNames := make([]string, 0, len(input.Names))
+	seenNames := make(map[string]struct{}, len(input.Names))
+	for _, name := range input.Names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := seenNames[name]; ok {
+			continue
+		}
+		seenNames[name] = struct{}{}
+		cleanNames = append(cleanNames, name)
+	}
+	if len(cleanNames) == 0 {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "names is required")
+		return
+	}
+	input.Names = cleanNames
 	if input.CaseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *input.CaseID) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return

@@ -27,7 +27,8 @@ type mailDraftInput struct {
 
 func (a *API) listMailDrafts(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	rows, err := a.DB.Query(r.Context(), `SELECT id,case_id,to_addresses,cc_addresses,subject,body,status,created_at,updated_at FROM mail_drafts WHERE user_id=$1 AND status IN ('draft','sending','sent_unknown') ORDER BY updated_at DESC LIMIT 100`, user.ID)
+	_, _ = a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='draft',sending_started_at=NULL,sending_token=NULL,updated_at=now() WHERE user_id=$1 AND status='sending' AND sending_started_at < now()-interval '2 minutes'`, user.ID)
+	rows, err := a.DB.Query(r.Context(), `SELECT id,case_id,to_addresses,cc_addresses,subject,body,status,created_at,updated_at FROM mail_drafts WHERE user_id=$1 AND status IN ('draft','sending','sent','sent_unknown') ORDER BY updated_at DESC LIMIT 100`, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -147,11 +148,14 @@ func (a *API) attachMailDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusConflict, "DOCUMENT_SCAN_REQUIRED", "document scan has not passed")
 		return
 	}
-	if ownerID != user.ID {
-		if visibility != "shared" || !downloadAllowed || !a.caseAccessForOwnerOrCollaborator(r, user.ID, caseID) {
-			writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "document cannot be attached")
-			return
-		}
+	canUse, useErr := a.canUseDocument(r.Context(), user.ID, caseID, ownerID, visibility, downloadAllowed)
+	if useErr != nil {
+		writeServerError(w, r, useErr)
+		return
+	}
+	if !canUse || !a.caseAccessForOwnerOrCollaborator(r, user.ID, caseID) {
+		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "document cannot be attached")
+		return
 	}
 	if !a.caseAccessForOwnerOrCollaborator(r, user.ID, caseID) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document version not found")
@@ -265,7 +269,7 @@ func (a *API) resolveMailDraftSent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := currentUser(r.Context())
-	result, err := a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='sent',sending_started_at=NULL,sending_token=NULL,updated_at=now() WHERE id=$1 AND user_id=$2 AND status IN ('sending','sent_unknown')`, draftID, user.ID)
+	result, err := a.DB.Exec(r.Context(), `UPDATE mail_drafts SET status='sent',sending_started_at=NULL,sending_token=NULL,updated_at=now() WHERE id=$1 AND user_id=$2 AND status='sent_unknown'`, draftID, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -300,7 +304,11 @@ func (a *API) draftAttachments(r *http.Request, draftID, userID uuid.UUID) ([]ma
 		if err := rows.Scan(&name, &typ, &key, &scanStatus, &caseID, &ownerID, &visibility, &downloadAllowed); err != nil {
 			return nil, err
 		}
-		if !a.caseAccessForOwnerOrCollaborator(r, userID, caseID) || (ownerID != userID && (visibility != "shared" || !downloadAllowed)) {
+		canUse, useErr := a.canUseDocument(r.Context(), userID, caseID, ownerID, visibility, downloadAllowed)
+		if useErr != nil {
+			return nil, useErr
+		}
+		if !a.caseAccessForOwnerOrCollaborator(r, userID, caseID) || !canUse {
 			return nil, fmt.Errorf("document is no longer available for this draft")
 		}
 		if scanStatus != "passed" {
@@ -327,7 +335,7 @@ func buildMailMIME(from string, to, cc []string, subject, body string, attachmen
 	if len(cc) > 0 {
 		b.WriteString("Cc: " + strings.Join(cc, ", ") + "\r\n")
 	}
-	b.WriteString("Subject: " + subject + "\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n\r\n--" + boundary + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + body + "\r\n")
+	b.WriteString("Subject: " + mime.QEncoding.Encode("UTF-8", subject) + "\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n\r\n--" + boundary + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + body + "\r\n")
 	for _, attachment := range attachments {
 		data, err := os.ReadFile(attachment.Path)
 		if err != nil {

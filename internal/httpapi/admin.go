@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	stdmail "net/mail"
 	"strings"
 	"time"
 
@@ -47,6 +48,12 @@ func (a *API) createInvitation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "email is required")
 		return
 	}
+	input.Email = strings.TrimSpace(input.Email)
+	parsed, parseErr := stdmail.ParseAddress(input.Email)
+	if parseErr != nil || parsed.Address != input.Email {
+		writeError(w, r, http.StatusBadRequest, "INVALID_MAIL_ADDRESS", "email must be a single mailbox address")
+		return
+	}
 	token, err := newToken()
 	if err != nil {
 		writeServerError(w, r, err)
@@ -54,13 +61,13 @@ func (a *API) createInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 	expiresAt := time.Now().UTC().Add(a.Config.InvitationTTL)
 	var id uuid.UUID
-	err = a.DB.QueryRow(r.Context(), `INSERT INTO invitations(email,token_hash,invited_by,expires_at) VALUES($1,$2,$3,$4) RETURNING id`, strings.TrimSpace(input.Email), tokenHash(token), user.ID, expiresAt).Scan(&id)
+	err = a.DB.QueryRow(r.Context(), `INSERT INTO invitations(email,token_hash,invited_by,expires_at) VALUES($1,$2,$3,$4) RETURNING id`, input.Email, tokenHash(token), user.ID, expiresAt).Scan(&id)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	a.audit(r.Context(), &user.ID, "create", "invitation", &id, map[string]any{"email": strings.TrimSpace(input.Email)})
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "email": strings.TrimSpace(input.Email), "token": token, "expiresAt": expiresAt})
+	a.audit(r.Context(), &user.ID, "create", "invitation", &id, map[string]any{"email": input.Email})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "email": input.Email, "token": token, "expiresAt": expiresAt})
 }
 
 func (a *API) listUsers(w http.ResponseWriter, r *http.Request) {
@@ -140,6 +147,10 @@ func (a *API) updateUserStatus(w http.ResponseWriter, r *http.Request) {
 			writeServerError(w, r, err)
 			return
 		}
+		_, _ = tx.Exec(r.Context(), `UPDATE ai_runs SET status='failed',completed_at=now(),error_code='ACCOUNT_DISABLED',error_message='the account is disabled' WHERE user_id=$1 AND status IN ('queued','running')`, targetID)
+		_, _ = tx.Exec(r.Context(), `UPDATE transcriptions SET status='failed',error_message='the account is disabled',updated_at=now() WHERE owner_id=$1 AND status IN ('queued','running')`, targetID)
+		_, _ = tx.Exec(r.Context(), `UPDATE document_ai_jobs SET status='failed',error_message='the account is disabled',completed_at=now() WHERE owner_id=$1 AND status IN ('queued','running')`, targetID)
+		_, _ = tx.Exec(r.Context(), `UPDATE jobs SET status='failed',error_message='the account is disabled',completed_at=now() WHERE owner_id=$1 AND status IN ('queued','running')`, targetID)
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeServerError(w, r, err)

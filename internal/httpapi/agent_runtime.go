@@ -180,7 +180,7 @@ func (r *agentRuntime) cancel(userID uuid.UUID, runID uuid.UUID) bool {
 	return false
 }
 
-func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, runID, input, thinking, externalScope, modeName string, documentFiles []runtimeFile) (<-chan *event.Event, error) {
+func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, runID, input, thinking, externalScope, modeName, modelOverride string, documentFiles []runtimeFile) (<-chan *event.Event, error) {
 	baseURL, modelName, apiKey, enabled, err := r.config(ctx, userID)
 	if err != nil && err != pgx.ErrNoRows {
 		return nil, err
@@ -188,14 +188,17 @@ func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, run
 	if baseURL == "" {
 		baseURL = "https://api.deepseek.com"
 	}
+	if modelOverride != "" {
+		modelName = modelOverride
+	}
 	if modelName == "" {
 		modelName = "deepseek-flash"
 	}
-	if !enabled || apiKey == "" {
+	mode := agentMode(modeName)
+	cliMode := mode == agentModeCodex || mode == agentModeClaudeCode
+	if !cliMode && (!enabled || apiKey == "") {
 		return nil, fmt.Errorf("DeepSeek API key is not configured")
 	}
-
-	mode := agentMode(modeName)
 	if !validAgentMode(string(mode)) {
 		mode = agentModeCoordinator
 	}
@@ -509,10 +512,16 @@ func safeRuntimeName(value string) string {
 			builder.WriteRune(character)
 		}
 	}
-	if builder.Len() == 0 {
-		return "unnamed"
+	result := builder.String()
+	if result == "" || result == "." || result == ".." {
+		sum := sha256.Sum256([]byte(value))
+		return "unnamed-" + fmt.Sprintf("%x", sum[:4])
 	}
-	return builder.String()
+	if result != value {
+		sum := sha256.Sum256([]byte(value))
+		result += "-" + fmt.Sprintf("%x", sum[:4])
+	}
+	return result
 }
 
 type runtimeFile struct {
@@ -521,24 +530,21 @@ type runtimeFile struct {
 }
 
 // persistRuntimeEvent stores the framework event as an application SSE event.
-func persistRuntimeEvent(ctx context.Context, db *pgxpool.Pool, runID uuid.UUID, sequence *int, evt *event.Event) {
-	if evt == nil || evt.Response == nil {
-		return
+func persistRuntimeEvent(ctx context.Context, db *pgxpool.Pool, runID uuid.UUID, evt *event.Event) error {
+	if evt == nil || evt.Response == nil || evt.IsRunnerCompletion() || evt.IsTerminalError() || evt.RunOutcome != nil {
+		return nil
 	}
-	data, _ := json.Marshal(evt)
+	data, err := json.Marshal(evt)
+	if err != nil { return err }
 	tx, err := db.Begin(ctx)
 	if err != nil {
-		return
+		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, runID.String()); err != nil {
-		return
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM ai_runs WHERE id=$1 AND status='running' FOR UPDATE`, runID).Scan(&locked); err != nil {
+		return err
 	}
-	var nextSequence int
-	if err := tx.QueryRow(ctx, `SELECT coalesce(max(sequence), 0)+1 FROM ai_run_events WHERE run_id=$1`, runID).Scan(&nextSequence); err != nil {
-		return
-	}
-	*sequence = nextSequence
 	eventType := "agent.event"
 	if evt.Response.IsPartial {
 		if len(evt.Response.Choices) > 0 && evt.Response.Choices[0].Delta.ReasoningContent != "" {
@@ -546,17 +552,11 @@ func persistRuntimeEvent(ctx context.Context, db *pgxpool.Pool, runID uuid.UUID,
 		} else {
 			eventType = "message.delta"
 		}
-	} else if evt.RunOutcome != nil {
-		eventType = "run.failed"
-	} else if evt.IsRunnerCompletion() {
-		eventType = "run.completed"
-	} else if evt.IsError() {
-		eventType = "run.failed"
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) VALUES($1,$2,$3,$4)`, runID, *sequence, eventType, data); err != nil {
-		return
+	if _, err := tx.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) SELECT $1::uuid,coalesce(max(sequence),0)+1,$2::text,$3::jsonb FROM ai_run_events WHERE run_id=$1`, runID, eventType, data); err != nil {
+		return err
 	}
-	_ = tx.Commit(ctx)
+	return tx.Commit(ctx)
 }
 
 type runtimeSessionService struct {

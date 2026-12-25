@@ -73,7 +73,11 @@ func (a *API) getLegalDocument(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) createCaseLawLink(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	user, _ := currentUser(r.Context())
@@ -122,7 +126,11 @@ func (a *API) createCaseLawLink(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) listCaseLawLinks(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
-	if err != nil || !a.caseAccessOrNotFound(w, r, caseID) {
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
 	rows, err := a.DB.Query(r.Context(), `SELECT l.id,l.legal_document_id,l.legal_article_id,d.title,coalesce(l.link_reason,''),l.recommendation_source,l.verification_status,l.created_at FROM case_legal_links l JOIN legal_documents d ON d.id=l.legal_document_id WHERE l.case_id=$1 ORDER BY l.created_at DESC`, caseID)
@@ -148,6 +156,12 @@ func (a *API) listCaseLawLinks(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) listNews(w http.ResponseWriter, r *http.Request) {
 	date := r.URL.Query().Get("date")
+	if date != "" {
+		if _, err := time.Parse("2006-01-02", date); err != nil {
+			writeError(w, r, http.StatusBadRequest, "INVALID_DATE", "date must be YYYY-MM-DD")
+			return
+		}
+	}
 	query := `SELECT id,title,published_at,source_name,original_url,coalesce(summary,'') FROM news_items`
 	args := []any{}
 	if date != "" {

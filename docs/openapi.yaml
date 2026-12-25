@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Juriona API
-  version: 0.1.0-alpha
+  version: 0.2.0
   description: 智律通律师办案系统 REST API。所有业务权限由服务端校验。
 servers:
   - url: http://localhost:9852/api/v1
@@ -25,40 +25,21 @@ paths:
   /auth/login:
     post:
       tags: [Auth]
-      summary: 登录
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/LoginRequest'}
-            example: {email: lawyer@example.com, password: 'correct horse battery staple'}
-      responses:
-        '200': {$ref: '#/components/responses/TokenResponse'}
-        '401': {$ref: '#/components/responses/Error'}
+      summary: '登录'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/LoginRequest'}, example: {email: lawyer@example.com, password: correct horse battery staple}}}}
+      responses: {'200': {$ref: '#/components/responses/TokenResponse'}, '401': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}
   /auth/refresh:
     post:
       tags: [Auth]
-      summary: 轮换会话令牌
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {type: object, required: [refreshToken], properties: {refreshToken: {type: string}}}
-      responses:
-        '200': {$ref: '#/components/responses/TokenResponse'}
-        '401': {$ref: '#/components/responses/Error'}
+      summary: '轮换会话令牌'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [refreshToken], properties: {refreshToken: {type: string}}}}}}
+      responses: {'200': {$ref: '#/components/responses/TokenResponse'}, '401': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}
   /auth/register:
     post:
       tags: [Auth]
-      summary: 使用管理员邀请注册律师账号
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/RegisterRequest'}
-      responses:
-        '201': {$ref: '#/components/responses/TokenResponse'}
-        '400': {$ref: '#/components/responses/Error'}
+      summary: '使用管理员邀请注册律师账号'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RegisterRequest'}}}}
+      responses: {'201': {$ref: '#/components/responses/TokenResponse'}, '400': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}
   /me:
     get:
       tags: [Auth]
@@ -100,34 +81,35 @@ paths:
     get:
       tags: [Cases]
       security: [{bearerAuth: []}]
-      summary: 案件详情；协作者不返回私人备注
-      responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}}
+      summary: '案件详情；协作者不返回私人备注'
+      responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}
     patch:
       tags: [Cases]
       security: [{bearerAuth: []}]
-      summary: 更新案件；A 可更新私人备注，B 不可
-      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CaseInput'}}}}
-      responses: {'200': {description: OK}, '403': {$ref: '#/components/responses/Error'}}
+      summary: '更新案件；A 可更新私人备注，B 不可'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CaseUpdate'}}}}
+      responses: {'200': {description: OK}, '403': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+      description: '仅案件所有者可更新。省略的字段保持原值，title 不能改为空白。'
   /cases/{caseID}/collaborators:
     parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
     get:
       tags: [Cases]
       security: [{bearerAuth: []}]
-      summary: 查询案件协作者
-      responses: {'200': {$ref: '#/components/responses/List'}}
+      summary: '查询案件协作者'
+      responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}
     post:
       tags: [Cases]
       security: [{bearerAuth: []}]
-      summary: A 授权协作者
+      summary: 'A 授权协作者'
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [email], properties: {email: {type: string, format: email}, canDownloadDocuments: {type: boolean}}}}}}
-      responses: {'201': {description: Created}, '404': {$ref: '#/components/responses/Error'}}
+      responses: {'201': {description: Created}, '404': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}
   /cases/{caseID}/collaborators/{userID}:
     delete:
       tags: [Cases]
       security: [{bearerAuth: []}]
-      summary: A 撤销协作授权
+      summary: 'A 撤销协作授权'
       parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: userID, required: true, schema: {type: string, format: uuid}}]
-      responses: {'204': {description: Revoked}, '404': {$ref: '#/components/responses/Error'}}
+      responses: {'204': {description: Revoked}, '404': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}
   /clients:
     get:
       tags: [Clients]
@@ -137,63 +119,64 @@ paths:
     post:
       tags: [Clients]
       security: [{bearerAuth: []}]
-      summary: 新建客户
+      summary: '新建客户'
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ClientInput'}}}}
-      responses: {'201': {description: Created}}
+      responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}}
   /calendar-events:
     get: {tags: [Planner], security: [{bearerAuth: []}], summary: 权限范围内的日程, responses: {'200': {$ref: '#/components/responses/List'}}}
     post:
       tags: [Planner]
       security: [{bearerAuth: []}]
-      summary: 新增日程
-      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlannerInput'}}}}
-      responses: {'201': {description: Created}}
+      summary: '新增日程'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CalendarEventInput'}}}}
+      responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /tasks:
     get: {tags: [Planner], security: [{bearerAuth: []}], summary: 权限范围内的待办, responses: {'200': {$ref: '#/components/responses/List'}}}
     post:
       tags: [Planner]
       security: [{bearerAuth: []}]
-      summary: 新增待办
-      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlannerInput'}}}}
-      responses: {'201': {description: Created}}
+      summary: '新增待办'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TaskInput'}}}}
+      responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /cases/{caseID}/documents:
     get:
       tags: [Documents]
       security: [{bearerAuth: []}]
-      summary: 列出案件文档
+      summary: '列出案件文档'
       parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
-      responses: {'200': {$ref: '#/components/responses/List'}}
+      responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}
     post:
       tags: [Documents]
       security: [{bearerAuth: []}]
-      summary: 上传案件文档
+      summary: '上传案件文档'
       parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
       requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}, title: {type: string}, visibility: {type: string, enum: [private, shared]}, downloadAllowed: {type: boolean}}}}}}
-      responses: {'201': {description: Created}, '413': {$ref: '#/components/responses/Error'}}
+      responses: {'201': {description: 文件已保存，异步扫描已排队, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentCreated'}}}}, '413': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}
   /ai/sessions:
     get: {tags: [AI], security: [{bearerAuth: []}], summary: 当前律师的 AI 会话, responses: {'200': {$ref: '#/components/responses/List'}}}
     post:
       tags: [AI]
       security: [{bearerAuth: []}]
-      summary: 新建 AI 会话
+      summary: '新建 AI 会话'
       requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {caseId: {type: string, format: uuid}, title: {type: string}}}}}}
-      responses: {'201': {description: Created}}
+      responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /ai/sessions/{sessionID}/runs:
     post:
       tags: [AI]
       security: [{bearerAuth: []}]
-      summary: 发起 DeepSeek AI 运行
+      summary: '提交 AI 运行到后台队列'
       parameters: [{in: path, name: sessionID, required: true, schema: {type: string, format: uuid}}]
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AIRunInput'}}}}
-      responses: {'202': {description: Accepted}, '404': {$ref: '#/components/responses/Error'}}
+      responses: {'202': {description: 运行已入队, content: {application/json: {schema: {$ref: '#/components/schemas/AIRunAccepted'}}}}, '404': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '422': {$ref: '#/components/responses/Error'}}
+      description: '提交后由 Worker 执行。用 runId 查询运行、订阅事件或取消，用 jobId 查询通用队列。eventsUrl 已包含 /api/v1。'
   /ai/runs/{runID}/events:
     get:
       tags: [AI]
       security: [{bearerAuth: []}]
-      summary: SSE 流式事件
-      description: 事件包括 run.started、reasoning.delta、message.delta、run.completed 和 run.failed。使用 Last-Event-ID 重连，重连前服务端重新校验案件授权。
+      summary: 'SSE 流式事件'
+      description: '使用 Last-Event-ID 续传。事件包括 run.started、agent.event、reasoning.delta、message.delta 和 run.completed。流提前关闭时查询运行详情确认状态及错误码。'
       parameters: [{in: path, name: runID, required: true, schema: {type: string, format: uuid}}, {in: header, name: Last-Event-ID, schema: {type: string}}]
-      responses: {'200': {description: text/event-stream}}
+      responses: {'200': {description: 按 sequence 顺序输出事件，连接结束后查询运行状态。, content: {text/event-stream: {schema: {type: string}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /search:
     get:
       tags: [Cases]
@@ -203,204 +186,204 @@ paths:
       responses: {'200': {$ref: '#/components/responses/List'}}
   /financial-entries:
     get: {tags: [Finance], security: [{bearerAuth: []}], summary: 财务流水, responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新增财务流水, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/FinancialEntryInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新增财务流水, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/FinancialEntryInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /finance/summary:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 财务汇总, responses: {'200': {description: OK}}}
+    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 财务汇总, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/FinanceSummary'}}}}, '400': {$ref: '#/components/responses/Error'}}, parameters: [{name: from, in: query, schema: {type: string, format: date}}, {name: to, in: query, schema: {type: string, format: date}}], description: from 和 to 默认为 UTC 当前日期前一个月与当天；from 晚于 to 时返回 400 INVALID_DATE_RANGE。}
   /calculators/{kind}/calculate:
     post:
       tags: [Finance]
       security: [{bearerAuth: []}]
-      summary: 法律费用计算器
+      summary: '法律费用计算器'
       parameters: [{in: path, name: kind, required: true, schema: {type: string, enum: [litigation_fee, preservation_fee, delay_interest]}}]
-      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
-      responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}}
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {amount: {type: string}, principal: {type: string}, startDate: {type: string, format: date}, endDate: {type: string, format: date}, paid: {type: string, description: 当前计算未使用该字段。}}, anyOf: [{required: [amount]}, {required: [principal, startDate, endDate]}]}}}}
+      responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+      description: 'litigation_fee、preservation_fee 需要 amount；delay_interest 需要 principal、startDate 和 endDate。金额使用十进制字符串。'
   /exports:
     get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 导出任务列表, responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Jobs], security: [{bearerAuth: []}], summary: 创建导出任务, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [exportType], properties: {exportType: {type: string}, filters: {type: object}}}}}}, responses: {'202': {description: Accepted}}}
+    post: {tags: [Jobs], security: [{bearerAuth: []}], summary: 创建导出任务, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [exportType], properties: {exportType: {type: string, enum: [cases, financial_entries]}, filters: {type: object, properties: {from: {type: string, format: date}, to: {type: string, format: date}, status: {type: string}}}}}}}}, responses: {'202': {description: 已入队, content: {application/json: {schema: {$ref: '#/components/schemas/QueuedResource'}}}}, '400': {$ref: '#/components/responses/Error'}}}
   /exports/{exportID}:
-    get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 导出任务状态, parameters: [{in: path, name: exportID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
+    get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 导出任务状态, parameters: [{in: path, name: exportID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /transcriptions:
-    post: {tags: [Jobs], security: [{bearerAuth: []}], summary: 创建 ASR 转写任务, requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file, confirmed], properties: {file: {type: string, format: binary}, confirmed: {type: boolean}}}}}}, responses: {'202': {description: Accepted}}}
+    post: {tags: [Jobs], security: [{bearerAuth: []}], summary: 创建 ASR 转写任务, requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file, confirmed], properties: {file: {type: string, format: binary}, confirmed: {type: boolean, enum: [true]}, caseId: {type: string, format: uuid}}}}}}, responses: {'202': {description: 已入队, content: {application/json: {schema: {$ref: '#/components/schemas/QueuedResource'}}}}, '400': {$ref: '#/components/responses/Error'}, '413': {$ref: '#/components/responses/Error'}, '415': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: WAV 或 Ogg Opus，最大 8 MiB。confirmed 必须为 true；可通过 caseId 关联有权访问的案件。}
     get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 转写任务列表, responses: {'200': {$ref: '#/components/responses/List'}}}
   /mail/drafts:
     get: {tags: [Mail], security: [{bearerAuth: []}], summary: 邮件草稿列表, responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 创建邮件草稿, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailDraftInput'}}}}, responses: {'201': {description: Created}}}
+    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 创建邮件草稿, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailDraftInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /ai/external-files:
     get: {tags: [AI], security: [{bearerAuth: []}], summary: 当前账号外发文件, responses: {'200': {$ref: '#/components/responses/List'}}}
   /ai/documents/{documentID}/external-file:
-    post: {tags: [AI], security: [{bearerAuth: []}], summary: 显式确认后上传 DeepSeek 文件, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [confirmed], properties: {confirmed: {type: boolean}, purpose: {type: string}}}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [AI], security: [{bearerAuth: []}], summary: 显式确认后上传 DeepSeek 文件, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [confirmed], properties: {confirmed: {type: boolean, enum: [true]}, purpose: {type: string, default: text_recognition, enum: [text_recognition, rich_layout_recognition, user_data]}}}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/ExternalFileCreated'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '401': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}, '502': {$ref: '#/components/responses/Error'}}}
   /ai/documents/{documentID}/ocr:
-    post: {tags: [AI], security: [{bearerAuth: []}], summary: 显式确认后创建 OCR 任务, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [confirmed], properties: {confirmed: {type: boolean}, purpose: {type: string}}}}}}, responses: {'202': {description: Accepted}}}
+    post: {tags: [AI], security: [{bearerAuth: []}], summary: 显式确认后创建 OCR 任务, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [confirmed], properties: {confirmed: {type: boolean, enum: [true]}, purpose: {type: string, default: text_recognition, enum: [text_recognition, rich_layout_recognition]}}}}}}, responses: {'202': {description: 已入队, content: {application/json: {schema: {$ref: '#/components/schemas/QueuedResource'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '401': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}, description: '用响应 id 查询 /ai/document-jobs/{jobID}。同一版本与用途已有排队或运行中任务时返回 409 OCR_ALREADY_RUNNING。'}
   /ai/document-jobs/{jobID}:
-    get: {tags: [AI], security: [{bearerAuth: []}], summary: OCR/文档 AI 任务状态, parameters: [{in: path, name: jobID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
+    get: {tags: [AI], security: [{bearerAuth: []}], summary: OCR/文档 AI 任务状态, parameters: [{in: path, name: jobID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: 文档识别结果与错误, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentAIJob'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /auth/logout:
     post: {tags: [Auth], security: [{bearerAuth: []}], summary: 退出当前会话, responses: {'204': {description: Revoked}, '401': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/close:
-    post: {tags: [Cases], security: [{bearerAuth: []}], summary: 关闭案件, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: Closed}}}
+    post: {tags: [Cases], security: [{bearerAuth: []}], summary: 关闭案件, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: Closed}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/print:
-    get: {tags: [Cases], security: [{bearerAuth: []}], summary: 获取案件 HTML 打印视图, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: HTML}}}
+    get: {tags: [Cases], security: [{bearerAuth: []}], summary: 获取案件 HTML 打印视图, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: HTML, content: {text/html: {schema: {type: string}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/matters:
-    get: {tags: [Cases], security: [{bearerAuth: []}], summary: 案件办理事项, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Cases], security: [{bearerAuth: []}], summary: 新增办理事项, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatterInput'}}}}, responses: {'201': {description: Created}}}
+    get: {tags: [Cases], security: [{bearerAuth: []}], summary: 案件办理事项, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Cases], security: [{bearerAuth: []}], summary: 新增办理事项, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatterInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/matters/{matterID}:
-    patch: {tags: [Cases], security: [{bearerAuth: []}], summary: 更新办理事项, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: matterID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatterInput'}}}}, responses: {'200': {description: Updated}}}
+    patch: {tags: [Cases], security: [{bearerAuth: []}], summary: 更新办理事项, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: matterID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatterUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/parties:
-    get: {tags: [Cases], security: [{bearerAuth: []}], summary: 案件当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Cases], security: [{bearerAuth: []}], summary: 新增当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PartyInput'}}}}, responses: {'201': {description: Created}}}
+    get: {tags: [Cases], security: [{bearerAuth: []}], summary: 案件当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Cases], security: [{bearerAuth: []}], summary: 新增当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PartyInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/parties/{partyID}:
-    patch: {tags: [Cases], security: [{bearerAuth: []}], summary: 更新当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: partyID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PartyInput'}}}}, responses: {'200': {description: Updated}}}
+    patch: {tags: [Cases], security: [{bearerAuth: []}], summary: 更新当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: partyID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PartyUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /clients/{clientID}:
-    get: {tags: [Clients], security: [{bearerAuth: []}], summary: 客户详情, parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
-    patch: {tags: [Clients], security: [{bearerAuth: []}], summary: 更新客户, parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ClientInput'}}}}, responses: {'200': {description: Updated}}}
+    get: {tags: [Clients], security: [{bearerAuth: []}], summary: 客户详情, parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    patch: {tags: [Clients], security: [{bearerAuth: []}], summary: 更新客户, parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ClientUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: 省略的字段保持原值，name 不能改为空白。}
   /calendar-events/{eventID}:
-    patch: {tags: [Planner], security: [{bearerAuth: []}], summary: 更新日程, parameters: [{in: path, name: eventID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlannerInput'}}}}, responses: {'200': {description: Updated}}}
+    patch: {tags: [Planner], security: [{bearerAuth: []}], summary: 更新日程, parameters: [{in: path, name: eventID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CalendarEventUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: 部分更新，传入的开始或结束时间会结合已有时间校验。结束早于开始返回 400 INVALID_TIME_RANGE。}
   /tasks/{taskID}:
-    patch: {tags: [Planner], security: [{bearerAuth: []}], summary: 更新待办, parameters: [{in: path, name: taskID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlannerInput'}}}}, responses: {'200': {description: Updated}}}
+    patch: {tags: [Planner], security: [{bearerAuth: []}], summary: 更新待办, parameters: [{in: path, name: taskID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TaskUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /documents/{documentID}:
-    get: {tags: [Documents], security: [{bearerAuth: []}], summary: 文档详情, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
-    patch: {tags: [Documents], security: [{bearerAuth: []}], summary: 更新文档可见性和下载权限, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentUpdate'}}}}, responses: {'200': {description: Updated}}}
+    get: {tags: [Documents], security: [{bearerAuth: []}], summary: 文档详情, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    patch: {tags: [Documents], security: [{bearerAuth: []}], summary: 更新文档可见性和下载权限, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /documents/{documentID}/versions:
-    post: {tags: [Documents], security: [{bearerAuth: []}], summary: 上传文档新版本, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}}}}}}, responses: {'201': {description: Created}}}
+    post: {tags: [Documents], security: [{bearerAuth: []}], summary: 上传文档新版本, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}}}}}}, responses: {'201': {description: 文件已保存，异步扫描已排队, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentVersionCreated'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '413': {$ref: '#/components/responses/Error'}}}
   /documents/{documentID}/content:
-    get: {tags: [Documents], security: [{bearerAuth: []}], summary: 下载最新扫描通过的文档, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: Binary file}, '403': {$ref: '#/components/responses/Error'}}}
+    get: {tags: [Documents], security: [{bearerAuth: []}], summary: 下载最新扫描通过的文档, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: Binary file, content: {application/octet-stream: {schema: {type: string, format: binary}}}}, '403': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /ai/runs/{runID}:
-    get: {tags: [AI], security: [{bearerAuth: []}], summary: AI 运行状态, parameters: [{in: path, name: runID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
+    get: {tags: [AI], security: [{bearerAuth: []}], summary: AI 运行状态, parameters: [{in: path, name: runID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: 运行状态, content: {application/json: {schema: {$ref: '#/components/schemas/AIRun'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /ai/runs/{runID}/cancel:
-    post: {tags: [AI], security: [{bearerAuth: []}], summary: 取消 AI 运行, parameters: [{in: path, name: runID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: Cancelled}}}
+    post: {tags: [AI], security: [{bearerAuth: []}], summary: 取消 AI 运行, parameters: [{in: path, name: runID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: 返回当前状态；取消生效时为 failed，errorCode 为 AI_CANCELLED。, content: {application/json: {schema: {$ref: '#/components/schemas/AIRunCancellation'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /me/ai-profile:
     get: {tags: [AI], security: [{bearerAuth: []}], summary: DeepSeek 配置（不返回密钥）, responses: {'200': {description: OK}}}
-    put: {tags: [AI], security: [{bearerAuth: []}], summary: 更新 DeepSeek 配置, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AIProfileInput'}}}}, responses: {'200': {description: Updated}}}
+    put: {tags: [AI], security: [{bearerAuth: []}], summary: 更新 DeepSeek 配置, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AIProfileInput'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}}}
   /me/mail-profile:
     get: {tags: [Mail], security: [{bearerAuth: []}], summary: 邮箱配置（不返回授权码）, responses: {'200': {description: OK}}}
-    put: {tags: [Mail], security: [{bearerAuth: []}], summary: 配置 QQ/163/126/Yeah.net 邮箱, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailProfileInput'}}}}, responses: {'200': {description: Updated}}}
+    put: {tags: [Mail], security: [{bearerAuth: []}], summary: 配置 QQ/163/126/Yeah.net 邮箱, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailProfileInput'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}}}
     delete: {tags: [Mail], security: [{bearerAuth: []}], summary: 删除邮箱配置, responses: {'204': {description: Deleted}}}
   /mail/messages:
-    get: {tags: [Mail], security: [{bearerAuth: []}], summary: 读取收件箱最近邮件, responses: {'200': {$ref: '#/components/responses/List'}, '502': {$ref: '#/components/responses/Error'}}}
+    get: {tags: [Mail], security: [{bearerAuth: []}], summary: 读取收件箱最近邮件, responses: {'200': {$ref: '#/components/responses/List'}, '502': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /mail/messages/{sequence}:
-    get: {tags: [Mail], security: [{bearerAuth: []}], summary: 按 IMAP 序号读取邮件正文, parameters: [{in: path, name: sequence, required: true, schema: {type: integer}}], responses: {'200': {description: OK}}}
+    get: {tags: [Mail], security: [{bearerAuth: []}], summary: 按 IMAP 序号读取邮件正文, parameters: [{in: path, name: sequence, required: true, schema: {type: integer}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '502': {$ref: '#/components/responses/Error'}}}
   /mail/messages/send:
-    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 直接发送邮件（需要确认）, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailSendInput'}}}}, responses: {'202': {description: Submitted}}}
+    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 直接发送邮件（需要确认）, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailSendInput'}}}}, responses: {'202': {description: Submitted}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '502': {$ref: '#/components/responses/Error'}}}
   /mail/drafts/{draftID}:
-    patch: {tags: [Mail], security: [{bearerAuth: []}], summary: 更新邮件草稿, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailDraftInput'}}}}, responses: {'200': {description: Updated}}}
+    patch: {tags: [Mail], security: [{bearerAuth: []}], summary: 更新邮件草稿, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailDraftInput'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /mail/drafts/{draftID}/attachments:
-    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 关联扫描通过的案件文档, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailAttachmentInput'}}}}, responses: {'201': {description: Attached}}}
+    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 关联扫描通过的案件文档, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MailAttachmentInput'}}}}, responses: {'201': {description: Attached}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
   /mail/drafts/{draftID}/send:
-    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 发送邮件草稿（需要确认）, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'202': {description: Sent}}}
+    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 发送邮件草稿（需要确认）, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'202': {description: Sent}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '502': {$ref: '#/components/responses/Error'}}}
   /mail/drafts/{draftID}/resolve-sent:
-    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 确认邮件已提交并修正草稿状态, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'200': {description: Resolved}, '409': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Mail], security: [{bearerAuth: []}], summary: 确认邮件已提交并修正草稿状态, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'200': {description: Resolved}, '409': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}}
   /conflict-checks:
-    post: {tags: [Cases], security: [{bearerAuth: []}], summary: 当前权限范围内的利益冲突检索, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConflictCheckInput'}}}}, responses: {'201': {description: Completed}}}
+    post: {tags: [Cases], security: [{bearerAuth: []}], summary: 当前权限范围内的利益冲突检索, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConflictCheckInput'}}}}, responses: {'201': {description: Completed, content: {application/json: {schema: {$ref: '#/components/schemas/ConflictCheck'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: 至少提供一个非空姓名。}
   /financial-entries/{entryID}:
-    patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新财务流水, parameters: [{in: path, name: entryID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/FinancialEntryInput'}}}}, responses: {'200': {description: Updated}}}
+    patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新财务流水, parameters: [{in: path, name: entryID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/FinancialEntryUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /bills:
     get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单列表（含应收、已收和未收金额）, responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新建草稿账单, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillInput'}}}}, responses: {'201': {description: Created}}}
+    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新建草稿账单, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillInput'}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/BillCreated'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}}
   /bills/{billID}:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单详情、条目和付款, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
-    patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新账单或状态, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillInput'}}}}, responses: {'200': {description: Updated}}}
+    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单详情、条目和付款, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新账单或状态, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}}
   /bills/{billID}/items:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新增账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillItemInput'}}}}, responses: {'201': {description: Created}}}
+    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新增账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillItemInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}}}
   /bills/{billID}/items/{itemID}:
-    patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: itemID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillItemInput'}}}}, responses: {'200': {description: Updated}}}
-    delete: {tags: [Finance], security: [{bearerAuth: []}], summary: 删除账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: itemID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}}}
+    patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: itemID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillItemUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Finance], security: [{bearerAuth: []}], summary: 删除账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: itemID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /bills/{billID}/payments:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单付款记录, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 登记账单付款, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillPaymentInput'}}}}, responses: {'201': {description: Created}, '409': {$ref: '#/components/responses/Error'}}}
+    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单付款记录, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 登记账单付款, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillPaymentInput'}}}}, responses: {'201': {description: Created}, '409': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}}
   /bills/{billID}/payments/{paymentID}:
-    delete: {tags: [Finance], security: [{bearerAuth: []}], summary: 删除账单付款并重算状态, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: paymentID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}}}
+    delete: {tags: [Finance], security: [{bearerAuth: []}], summary: 删除账单付款并重算状态, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: paymentID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /laws:
-    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规库, parameters: [{in: query, name: q, schema: {type: string}}], responses: {'200': {$ref: '#/components/responses/List'}}}
+    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规库, parameters: [{in: query, name: q, schema: {type: string}}], responses: {'200': {$ref: '#/components/responses/List'}, '409': {$ref: '#/components/responses/Error'}}}
   /laws/{lawID}:
-    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规正文和条文, parameters: [{in: path, name: lawID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
+    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规正文和条文, parameters: [{in: path, name: lawID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/law-links:
-    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 案件关联法规, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Legal], security: [{bearerAuth: []}], summary: 关联法规条文, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/LawLinkInput'}}}}, responses: {'201': {description: Created}}}
+    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 案件关联法规, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Legal], security: [{bearerAuth: []}], summary: 关联法规条文, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/LawLinkInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}}
   /news:
-    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规资讯, parameters: [{in: query, name: date, schema: {type: string, format: date}}], responses: {'200': {$ref: '#/components/responses/List'}}}
+    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规资讯, parameters: [{in: query, name: date, schema: {type: string, format: date}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}}
   /templates:
     get: {tags: [Legal], security: [{bearerAuth: []}], summary: 文书模板列表, parameters: [{in: query, name: q, schema: {type: string}}], responses: {'200': {$ref: '#/components/responses/List'}}}
   /templates/{templateID}:
-    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 模板最新版本, parameters: [{in: path, name: templateID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
+    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 模板最新版本, parameters: [{in: path, name: templateID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /exports/{exportID}/content:
-    get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 下载已完成导出, parameters: [{in: path, name: exportID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: CSV file}}}
+    get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 下载已完成导出, parameters: [{in: path, name: exportID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: CSV file, content: {text/csv: {schema: {type: string, format: binary}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /transcriptions/{transcriptionID}:
-    get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 转写任务详情, parameters: [{in: path, name: transcriptionID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
-    patch: {tags: [Jobs], security: [{bearerAuth: []}], summary: 修改已结束的转写文本, parameters: [{in: path, name: transcriptionID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [transcript], properties: {transcript: {type: string}}}}}}, responses: {'200': {description: Updated}}}
+    get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 转写任务详情, parameters: [{in: path, name: transcriptionID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: 转写结果与错误, content: {application/json: {schema: {$ref: '#/components/schemas/Transcription'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    patch: {tags: [Jobs], security: [{bearerAuth: []}], summary: 修改已结束的转写文本, parameters: [{in: path, name: transcriptionID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [transcript], properties: {transcript: {type: string}}}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}}
   /transcriptions/{transcriptionID}/save:
-    post: {tags: [Jobs], security: [{bearerAuth: []}], summary: 保存转写到日程或案件, parameters: [{in: path, name: transcriptionID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {caseId: {type: string, format: uuid}, eventId: {type: string, format: uuid}}}}}}, responses: {'200': {description: Saved}}}
+    post: {tags: [Jobs], security: [{bearerAuth: []}], summary: 保存转写到日程或案件, parameters: [{in: path, name: transcriptionID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {caseId: {type: string, format: uuid}, eventId: {type: string, format: uuid}}, anyOf: [{required: [caseId]}, {required: [eventId]}]}}}}, responses: {'200': {description: Saved, content: {application/json: {schema: {$ref: '#/components/schemas/TranscriptionSaved'}}}}, '400': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}, description: 至少指定 caseId 或 eventId，同时提供时必须属于同一案件。保存为案件事项需要案件所有者权限。}
   /ai/write-proposals:
     get: {tags: [AI], security: [{bearerAuth: []}], summary: AI 写入提案列表, responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [AI], security: [{bearerAuth: []}], summary: 创建待人工确认的写入提案, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/WriteProposalInput'}}}}, responses: {'201': {description: Created}}}
+    post: {tags: [AI], security: [{bearerAuth: []}], summary: 创建待人工确认的写入提案, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/WriteProposalInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /ai/write-proposals/{proposalID}/confirm:
-    post: {tags: [AI], security: [{bearerAuth: []}], summary: 确认并执行 AI 写入提案, parameters: [{in: path, name: proposalID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [version], properties: {version: {type: integer}}}}}}, responses: {'201': {description: Confirmed}, '409': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [AI], security: [{bearerAuth: []}], summary: 确认并执行 AI 写入提案, parameters: [{in: path, name: proposalID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [version], properties: {version: {type: integer}}}}}}, responses: {'201': {description: Confirmed}, '409': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /me/ai-memories:
     get: {tags: [Runtime], security: [{bearerAuth: []}], summary: 当前账号 AI 记忆, responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Runtime], security: [{bearerAuth: []}], summary: 新增私有 AI 记忆, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MemoryInput'}}}}, responses: {'201': {description: Created}}}
+    post: {tags: [Runtime], security: [{bearerAuth: []}], summary: 新增私有 AI 记忆, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MemoryInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}}}
   /me/ai-memories/{memoryID}:
-    delete: {tags: [Runtime], security: [{bearerAuth: []}], summary: 删除 AI 记忆, parameters: [{in: path, name: memoryID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}}}
+    delete: {tags: [Runtime], security: [{bearerAuth: []}], summary: 删除 AI 记忆, parameters: [{in: path, name: memoryID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /me/mcp-configs:
     get: {tags: [Runtime], security: [{bearerAuth: []}], summary: 当前账号 MCP 配置元数据, responses: {'200': {$ref: '#/components/responses/List'}}}
   /me/mcp-configs/{name}:
-    put: {tags: [Runtime], security: [{bearerAuth: []}], summary: 写入加密 MCP 配置, parameters: [{in: path, name: name, required: true, schema: {type: string}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MCPConfigInput'}}}}, responses: {'200': {description: Updated}}}
-    delete: {tags: [Runtime], security: [{bearerAuth: []}], summary: 删除 MCP 配置, parameters: [{in: path, name: name, required: true, schema: {type: string}}], responses: {'204': {description: Deleted}}}
+    put: {tags: [Runtime], security: [{bearerAuth: []}], summary: 写入加密 MCP 配置, parameters: [{in: path, name: name, required: true, schema: {type: string}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MCPConfigInput'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Runtime], security: [{bearerAuth: []}], summary: 删除 MCP 配置, parameters: [{in: path, name: name, required: true, schema: {type: string}}], responses: {'204': {description: Deleted}, '404': {$ref: '#/components/responses/Error'}}}
   /me/skill-configs:
     get: {tags: [Runtime], security: [{bearerAuth: []}], summary: 当前账号 Skills 配置元数据, responses: {'200': {$ref: '#/components/responses/List'}}}
   /me/skill-configs/{name}:
-    put: {tags: [Runtime], security: [{bearerAuth: []}], summary: 写入账号隔离 Skill, parameters: [{in: path, name: name, required: true, schema: {type: string}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/SkillConfigInput'}}}}, responses: {'200': {description: Updated}}}
-    delete: {tags: [Runtime], security: [{bearerAuth: []}], summary: 删除 Skill, parameters: [{in: path, name: name, required: true, schema: {type: string}}], responses: {'204': {description: Deleted}}}
+    put: {tags: [Runtime], security: [{bearerAuth: []}], summary: 写入账号隔离 Skill, parameters: [{in: path, name: name, required: true, schema: {type: string}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/SkillConfigInput'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Runtime], security: [{bearerAuth: []}], summary: 删除 Skill, parameters: [{in: path, name: name, required: true, schema: {type: string}}], responses: {'204': {description: Deleted}, '404': {$ref: '#/components/responses/Error'}}}
   /jobs/{jobID}:
-    get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 通用后台任务状态, parameters: [{in: path, name: jobID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
+    get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 通用后台任务状态, parameters: [{in: path, name: jobID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: 队列执行状态，业务结果以对应资源详情为准。, content: {application/json: {schema: {$ref: '#/components/schemas/Job'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /ai/external-files/{fileID}:
-    delete: {tags: [AI], security: [{bearerAuth: []}], summary: 删除 DeepSeek 远端文件并撤销本地记录, parameters: [{in: path, name: fileID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}}}
+    delete: {tags: [AI], security: [{bearerAuth: []}], summary: 删除 DeepSeek 远端文件并撤销本地记录, parameters: [{in: path, name: fileID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}, '502': {$ref: '#/components/responses/Error'}}}
   /backups:
-    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 管理员可见备份列表, responses: {'200': {$ref: '#/components/responses/List'}}}
+    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 管理员可见备份列表, responses: {'200': {$ref: '#/components/responses/List'}, '403': {$ref: '#/components/responses/Error'}}, description: 仅管理员可访问。}
   /restores:
-    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 管理员可见恢复列表, responses: {'200': {$ref: '#/components/responses/List'}}}
+    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 管理员可见恢复列表, responses: {'200': {$ref: '#/components/responses/List'}, '403': {$ref: '#/components/responses/Error'}}, description: 仅管理员可访问。}
   /admin/invitations:
-    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 创建律师邀请, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [email], properties: {email: {type: string, format: email}}}}}}, responses: {'201': {description: Created}}}
+    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 创建律师邀请, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [email], properties: {email: {type: string, format: email}}}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/InvitationCreated'}}}}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
   /admin/users:
-    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 用户列表, responses: {'200': {$ref: '#/components/responses/List'}}}
+    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 用户列表, responses: {'200': {$ref: '#/components/responses/List'}, '403': {$ref: '#/components/responses/Error'}}}
   /admin/users/{userID}/status:
-    patch: {tags: [Admin], security: [{bearerAuth: []}], summary: 启用或停用账号, parameters: [{in: path, name: userID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [status], properties: {status: {type: string, enum: [active, disabled]}}}}}}, responses: {'200': {description: Updated}}}
+    patch: {tags: [Admin], security: [{bearerAuth: []}], summary: 启用或停用账号, parameters: [{in: path, name: userID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [status], properties: {status: {type: string, enum: [active, disabled]}}}}}}, responses: {'200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/UserStatus'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}, description: 停用会撤销会话。不能停用最后一名活跃管理员（409 LAST_ADMIN）。}
   /admin/audit-events:
-    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 审计事件, responses: {'200': {$ref: '#/components/responses/List'}}}
+    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 审计事件, responses: {'200': {$ref: '#/components/responses/List'}, '403': {$ref: '#/components/responses/Error'}}}
   /admin/backups:
-    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 创建加密备份, responses: {'202': {description: Accepted}}}
+    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 创建加密备份, responses: {'202': {description: 已入队, content: {application/json: {schema: {$ref: '#/components/schemas/QueuedResource'}}}}, '403': {$ref: '#/components/responses/Error'}}}
   /admin/backups/{backupID}:
-    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 备份详情, parameters: [{in: path, name: backupID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
+    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 备份详情, parameters: [{in: path, name: backupID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: 返回产物就绪标志，不暴露内部存储路径。, content: {application/json: {schema: {$ref: '#/components/schemas/Backup'}}}}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /admin/restores:
-    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 创建隔离恢复验证, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [backupId], properties: {backupId: {type: string, format: uuid}}}}}}, responses: {'202': {description: Accepted}}}
+    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 创建隔离恢复验证, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [backupId], properties: {backupId: {type: string, format: uuid}}}}}}, responses: {'202': {description: 已排队，执行隔离验证, content: {application/json: {schema: {$ref: '#/components/schemas/RestoreAccepted'}}}}, '403': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}}
   /admin/restores/{restoreID}:
-    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 恢复验证详情, parameters: [{in: path, name: restoreID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}}}
+    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 恢复验证详情, parameters: [{in: path, name: restoreID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: 恢复验证状态, content: {application/json: {schema: {$ref: '#/components/schemas/Restore'}}}}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /admin/restores/{restoreID}/approve:
-    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 恢复审批尝试（当前禁止生产切换）, parameters: [{in: path, name: restoreID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'501': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 恢复审批尝试（当前禁止生产切换）, parameters: [{in: path, name: restoreID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'501': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
   /admin/security/key:
-    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 密钥管理器状态, responses: {'200': {description: Key manager status}}}
+    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 密钥管理器状态, responses: {'200': {description: Key manager status}, '503': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
   /admin/security/key/rotate:
-    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 轮换 Vault Transit 密钥, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'202': {description: Rotated}, '409': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 轮换 Vault Transit 密钥, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'202': {description: Rotated}, '409': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
 components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer, bearerFormat: opaque}
   schemas:
     LoginRequest: {type: object, required: [email, password], properties: {email: {type: string, format: email}, password: {type: string, format: password}}}
     RegisterRequest: {type: object, required: [invitationToken, email, displayName, password], properties: {invitationToken: {type: string}, email: {type: string, format: email}, displayName: {type: string}, password: {type: string, format: password, minLength: 10}}}
-    CaseInput: {type: object, required: [title], properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation}, stage: {type: string, example: intake}, courtName: {type: string}, privateNotes: {type: string}}}
-    ClientInput: {type: object, required: [name], properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other]}, phone: {type: string}, email: {type: string, format: email}, address: {type: string}, notes: {type: string}}}
-    PlannerInput: {type: object, required: [title], properties: {caseId: {type: string, format: uuid}, title: {type: string}, description: {type: string}, startsAt: {type: string, format: date-time}, endsAt: {type: string, format: date-time}, dueAt: {type: string, format: date-time}, dueDate: {type: string, format: date}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
-    AIRunInput: {type: object, required: [message], properties: {message: {type: string}, thinking: {type: string, enum: [none, low, high, max], default: high}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code], default: coordinator, description: trpc-agent-go 编排或 CLI Agent 模式}, externalScope: {type: string, enum: [none, public_search, approved_documents], default: none}, publicSearchConfirmed: {type: boolean, description: public_search 时必须为 true}, documentsConfirmed: {type: boolean, description: approved_documents 时必须为 true}, documentIds: {type: array, items: {type: string, format: uuid}}}}
+    CaseInput: {type: object, required: [title], properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation, enum: [litigation, consultation, preservation, filing, other], default: consultation}, stage: {type: string, example: intake, enum: [intake, preparation, trial, execution, closed], default: intake}, courtName: {type: string}, privateNotes: {type: string}}}
+    ClientInput: {type: object, required: [name], properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other], default: individual}, phone: {type: string}, email: {type: string, description: 允许空字符串；非空时须为单个邮箱地址。}, address: {type: string}, notes: {type: string}}}
+    AIRunInput: {type: object, required: [message], properties: {message: {type: string}, thinking: {type: string, enum: [none, low, high, max], description: 省略时采用账号的 thinkingDefault。}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code], default: coordinator, description: trpc-agent-go 编排或 CLI Agent 模式}, externalScope: {type: string, enum: [none, public_search, approved_documents], default: none}, publicSearchConfirmed: {type: boolean, description: public_search 时必须为 true}, documentsConfirmed: {type: boolean, description: approved_documents 时必须为 true}, documentIds: {type: array, items: {type: string, format: uuid}, description: 仅用于 approved_documents，需确认并提供可访问的文档 ID。}}}
     FinancialEntryInput: {type: object, required: [entryType, amount, occurredOn], properties: {caseId: {type: string, format: uuid}, entryType: {type: string, enum: [income, expense]}, amount: {type: string}, currency: {type: string, example: CNY}, occurredOn: {type: string, format: date}, category: {type: string}, description: {type: string}}}
     MailDraftInput: {type: object, properties: {caseId: {type: string, format: uuid}, to: {type: array, items: {type: string, format: email}}, cc: {type: array, items: {type: string, format: email}}, subject: {type: string}, body: {type: string}}}
-    MatterInput: {type: object, required: [matterType, title], properties: {matterType: {type: string, enum: [litigation, consultation, preservation, filing, other]}, title: {type: string}, status: {type: string}, dueDate: {type: string, format: date}}}
+    MatterInput: {type: object, required: [matterType, title], properties: {matterType: {type: string, enum: [litigation, consultation, preservation, filing, other]}, title: {type: string}, status: {type: string, enum: [pending, completed, cancelled]}, dueDate: {type: string, format: date}}}
     PartyInput: {type: object, required: [name, partyRole], properties: {name: {type: string}, partyRole: {type: string}, clientId: {type: string, format: uuid}, necessaryData: {type: object}}}
     DocumentUpdate: {type: object, properties: {title: {type: string}, visibility: {type: string, enum: [private, shared]}, downloadAllowed: {type: boolean}}}
     AIProfileInput: {type: object, properties: {model: {type: string}, baseUrl: {type: string, format: uri}, apiKey: {type: string, writeOnly: true}, clearApiKey: {type: boolean}, thinkingDefault: {type: string, enum: [none, low, high, max]}, enabled: {type: boolean}}}
-    MailProfileInput: {type: object, required: [provider, email, authorizationCode], properties: {provider: {type: string, enum: [qq, 163, 126, yeah]}, email: {type: string, format: email}, authorizationCode: {type: string, writeOnly: true}}}
-    MailSendInput: {type: object, required: [to, subject, body, confirmed], properties: {to: {type: array, items: {type: string, format: email}}, cc: {type: array, items: {type: string, format: email}}, subject: {type: string}, body: {type: string}, confirmed: {type: boolean}}}
+    MailProfileInput: {type: object, required: [provider, email, authorizationCode], properties: {provider: {type: string, enum: [qq, '163', '126', yeah]}, email: {type: string, format: email}, authorizationCode: {type: string, writeOnly: true}}}
+    MailSendInput: {type: object, required: [to, subject, body, confirmed], properties: {to: {type: array, items: {type: string, format: email}}, cc: {type: array, items: {type: string, format: email}}, subject: {type: string}, body: {type: string}, confirmed: {type: boolean, enum: [true]}}}
     MailAttachmentInput: {type: object, required: [documentVersionId], properties: {documentVersionId: {type: string, format: uuid}}}
-    ConfirmationInput: {type: object, required: [confirmed], properties: {confirmed: {type: boolean}}}
+    ConfirmationInput: {type: object, required: [confirmed], properties: {confirmed: {type: boolean, enum: [true]}}}
     ConflictCheckInput: {type: object, required: [names], properties: {caseId: {type: string, format: uuid}, names: {type: array, minItems: 1, items: {type: string}}}}
-    BillInput: {type: object, properties: {caseId: {type: string, format: uuid}, clientId: {type: string, format: uuid}, billNumber: {type: string}, currency: {type: string, example: CNY}, issuedOn: {type: string, format: date}, dueOn: {type: string, format: date}, notes: {type: string}, status: {type: string, enum: [draft, issued, void]}}}
+    BillInput: {type: object, properties: {caseId: {type: string, format: uuid}, clientId: {type: string, format: uuid}, billNumber: {type: string}, currency: {type: string, example: CNY}, issuedOn: {type: string, format: date}, dueOn: {type: string, format: date}, notes: {type: string}, status: {type: string, enum: [draft, issued]}}, required: [billNumber]}
     BillItemInput: {type: object, required: [description, quantity, unitAmount], properties: {description: {type: string}, quantity: {type: string, example: '1.00'}, unitAmount: {type: string, example: '1000.00'}}}
     BillPaymentInput: {type: object, required: [amount, paidOn], properties: {amount: {type: string}, paidOn: {type: string, format: date}, note: {type: string}}}
     LawLinkInput: {type: object, required: [legalDocumentId], properties: {legalDocumentId: {type: string, format: uuid}, legalArticleId: {type: string, format: uuid}, reason: {type: string}}}
@@ -410,6 +393,36 @@ components:
     SkillConfigInput: {type: object, required: [content], properties: {content: {type: string}, enabled: {type: boolean}}}
     User: {type: object, properties: {id: {type: string, format: uuid}, email: {type: string, format: email}, displayName: {type: string}, role: {type: string}, status: {type: string}}}
     Error: {type: object, properties: {status: {type: integer}, code: {type: string}, message: {type: string}, requestId: {type: string}}}
+    CaseUpdate: {type: object, properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation, enum: [litigation, consultation, preservation, filing, other]}, stage: {type: string, example: intake, enum: [intake, preparation, trial, execution, closed]}, courtName: {type: string}, privateNotes: {type: string}}}
+    ClientUpdate: {type: object, properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other]}, phone: {type: string}, email: {type: string, description: 允许空字符串；非空时须为单个邮箱地址。}, address: {type: string}, notes: {type: string}}}
+    PartyUpdate: {type: object, properties: {name: {type: string}, partyRole: {type: string}, clientId: {type: string, format: uuid}, necessaryData: {type: object}}}
+    MatterUpdate: {type: object, properties: {matterType: {type: string, enum: [litigation, consultation, preservation, filing, other]}, title: {type: string}, status: {type: string, enum: [pending, completed, cancelled]}, dueDate: {type: string, format: date}}}
+    FinancialEntryUpdate: {type: object, properties: {entryType: {type: string, enum: [income, expense]}, amount: {type: string}, currency: {type: string, example: CNY}, occurredOn: {type: string, format: date}, category: {type: string}, description: {type: string}}}
+    BillItemUpdate: {type: object, properties: {description: {type: string}, quantity: {type: string, example: '1.00'}, unitAmount: {type: string, example: '1000.00'}}}
+    CalendarEventInput: {type: object, required: [title], properties: {caseId: {type: string, format: uuid}, title: {type: string}, description: {type: string}, startsAt: {type: string, format: date-time}, endsAt: {type: string, format: date-time}, dueDate: {type: string, format: date}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
+    CalendarEventUpdate: {type: object, properties: {title: {type: string}, description: {type: string}, startsAt: {type: string, format: date-time}, endsAt: {type: string, format: date-time}, dueDate: {type: string, format: date}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
+    TaskInput: {type: object, required: [title], properties: {caseId: {type: string, format: uuid}, title: {type: string}, description: {type: string}, dueAt: {type: string, format: date-time}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
+    TaskUpdate: {type: object, properties: {title: {type: string}, description: {type: string}, dueAt: {type: string, format: date-time}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
+    BillUpdate: {type: object, properties: {caseId: {type: string, format: uuid}, clientId: {type: string, format: uuid}, billNumber: {type: string}, currency: {type: string, example: CNY}, issuedOn: {type: string, format: date}, dueOn: {type: string, format: date}, notes: {type: string}, status: {type: string, enum: [draft, issued, void]}}}
+    AIRunAccepted: {type: object, required: [runId, jobId, status, agentMode, eventsUrl], properties: {runId: {type: string, format: uuid}, jobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}, status: {type: string, enum: [queued]}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code]}, eventsUrl: {type: string}}}
+    AIRun: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, provider: {type: string}, model: {type: string}, agentMode: {type: string}, caseId: {type: string, format: uuid, nullable: true}, createdAt: {type: string, format: date-time}, startedAt: {type: string, format: date-time, nullable: true}, completedAt: {type: string, format: date-time, nullable: true}, errorCode: {type: string, nullable: true}, errorMessage: {type: string, nullable: true}}}
+    AIRunCancellation: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, errorCode: {type: string, nullable: true}}}
+    DocumentCreated: {type: object, properties: {id: {type: string, format: uuid}, versionId: {type: string, format: uuid}, size: {type: integer, format: int64}, sha256: {type: string}, scanStatus: {type: string, enum: [pending]}, scanJobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}}}
+    DocumentVersionCreated: {type: object, properties: {documentId: {type: string, format: uuid}, versionId: {type: string, format: uuid}, size: {type: integer, format: int64}, sha256: {type: string}, scanStatus: {type: string, enum: [pending]}, scanJobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}}}
+    QueuedResource: {type: object, required: [id, jobId, status], properties: {id: {type: string, format: uuid, description: 业务资源 ID，用于相应的详情接口。}, jobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}, status: {type: string, enum: [queued]}}}
+    Job: {type: object, properties: {id: {type: string, format: uuid}, kind: {type: string}, status: {type: string}, attempts: {type: integer}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}}}
+    Transcription: {type: object, properties: {id: {type: string, format: uuid}, caseId: {type: string, format: uuid, nullable: true}, provider: {type: string}, status: {type: string}, transcript: {type: string, nullable: true}, externalSent: {type: boolean}, createdAt: {type: string, format: date-time}, updatedAt: {type: string, format: date-time}, errorMessage: {type: string, nullable: true}}}
+    DocumentAIJob: {type: object, properties: {id: {type: string, format: uuid}, documentId: {type: string, format: uuid}, versionId: {type: string, format: uuid}, kind: {type: string}, purpose: {type: string}, provider: {type: string}, status: {type: string}, result: {}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}}}
+    RestoreAccepted: {type: object, properties: {id: {type: string, format: uuid}, jobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}, status: {type: string, enum: [queued]}, mode: {type: string, enum: [isolated_validation]}}}
+    Backup: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}, artifactsReady: {type: boolean}, sha256: {type: string, nullable: true}}}
+    Restore: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}, backupId: {type: string, format: uuid}, mode: {type: string, enum: [isolated_validation]}}}
+    FinanceSummary: {type: object, properties: {income: {type: string}, expense: {type: string}, balance: {type: string}, currency: {type: string}, timezone: {type: string}, to: {type: string, format: date}, from: {type: string, format: date}}}
+    InvitationCreated: {type: object, properties: {id: {type: string, format: uuid}, email: {type: string, format: email}, token: {type: string}, expiresAt: {type: string, format: date-time}}}
+    ExternalFileCreated: {type: object, properties: {id: {type: string, format: uuid}, documentId: {type: string, format: uuid}, versionId: {type: string, format: uuid}, provider: {type: string}, providerFileId: {type: string}, purpose: {type: string}}}
+    ConflictCheck: {type: object, properties: {id: {type: string, format: uuid}, scope: {type: string}, candidates: {type: array, items: {type: object}}, disposition: {type: string}}}
+    TranscriptionSaved: {type: object, properties: {id: {type: string, format: uuid}, saved: {type: boolean}}}
+    UserStatus: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}}}
+    BillCreated: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, currency: {type: string}}}
   responses:
     Error: {description: Error, content: {application/problem+json: {schema: {$ref: '#/components/schemas/Error'}, example: {status: 404, code: RESOURCE_NOT_FOUND, message: resource not found, requestId: req_123}}}}
     List: {description: List, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}, nextCursor: {type: string, nullable: true}}}}}}
