@@ -123,13 +123,13 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 ## 纯聊天（DeepSeek）
 
-所有请求使用 Juriona 的 Bearer token。每个账号在设置页通过 HTTPS `PUT /me/ai-profile` 配置自己的 `apiKey`、`baseUrl`（如 `https://api.deepseek.com`）、`model`（如 `deepseek-flash`）、`thinkingDefault` 和 `enabled: true`。已配置的账号可直接复用。`GET /me/ai-profile` 返回 `enabled` 和 `apiKeyConfigured`，不会回传密钥。聊天请求只发送下列参数，禁止传入密钥、用户 ID、角色历史、案件、文件或工具。
+所有请求使用 Juriona 的 Bearer token。每个账号在设置页通过 HTTPS `PUT /me/ai-profile` 配置自己的 `apiKey`、`baseUrl`（如 `https://api.deepseek.com`）、`model`（如 `deepseek-flash`）、`thinkingDefault` 和 `enabled: true`。`GET /me/ai-profile` 不回传密钥。普通对话的临时附件、公开搜索和 Agent 会话管理见[移动端 AI 接口](ai-mobile.md)。发送消息时不要传入密钥、用户 ID、角色历史、案件或自定义工具。
 
 1. `POST /ai/chats` 发送 `{}` 或 `{"title":"合同咨询"}`，从 `201` 响应取 `id`。空标题在首次成功时采用提问前 40 个字符（合并空白）。
 2. `POST /ai/chats/{chatID}/messages` 发送 `{"message":"如何区分定金和订金？","thinking":"none"}`。默认返回 `200` JSON，读取 `answer`；`finishReason=length` 表示回答达到长度上限。`thinking` 可选 `none`、`low`、`high`、`max`，省略沿用账号默认值。仅保存和展示回答正文。
 3. 追问时向同一地址发送 `{"message":"给我一个例子。","stream":true}`。Dio 设置 `ResponseType.stream`，按响应 Content-Type 分流。SSE 直接来自本次 POST，用连续 UTF-8 解码器和行解析器按空行分帧，解析 `data` JSON。`chat.started` 返回 `chatId`、`model`，逐个拼接 `message.delta.text`；`chat.completed` 返回 `turn`、`finishReason`、`createdAt`，表示本轮已入库。`chat.failed` 返回 `code`、`requestId`，丢弃本轮临时输出；`CHAT_REFUSED` 显示拒答提示。用户可取消 HTTP 请求停止生成。聊天不支持 Last-Event-ID 重放，断线后先刷新历史，避免重复计费。
-4. `GET /ai/chats/{chatID}/messages?after=0&limit=20` 返回 `chat`、`items`、`hasMore`。每项与非流式响应相同，含 `turn`、`question`、`answer`、`model`、`finishReason`、`createdAt`。升序分页时用最后一项的 `turn` 作为下一页 `after`。`GET /ai/chats?offset=0&limit=20` 按更新时间倒序列出会话。两处 `limit` 均为 1–50，默认 20。
-5. `PATCH /ai/chats/{chatID}` 发送 `{"title":"新标题"}`（非空，最多 120 字符）；`DELETE /ai/chats/{chatID}` 永久删除本地会话和历史，成功返回 `204`。
+4. `GET /ai/chats/{chatID}/messages?after=0&limit=20` 返回 `chat`、`items`、`hasMore`。每项与非流式响应相同，含 `turn`、`question`、`answer`、`model`、`finishReason`、`createdAt`。升序分页时用最后一项的 `turn` 作为下一页 `after`。`GET /ai/chats?offset=0&limit=20` 优先返回置顶会话，其余按更新时间倒序。两处 `limit` 均为 1–50，默认 20。
+5. `PATCH /ai/chats/{chatID}` 发送 `{"title":"新标题"}`（非空，最多 120 字符），或 `{"pinned":true}` / `{"pinned":false}` 切换置顶；`DELETE /ai/chats/{chatID}` 永久删除会话和历史，成功返回 `204`。
 
 同一会话一次只生成一条回复，`busy=true` 时禁用发送。`409 CHAT_BUSY` 请稍后刷新；`409 CHAT_PROFILE_REQUIRED` 或 `CHAT_PROFILE_INVALID` 引导检查设置；`502 CHAT_KEY_REJECTED` 或 `CHAT_BALANCE_REQUIRED` 检查供应商密钥或余额；`429` 请退避。流开始前的错误是 JSON，流开始后检查失败事件。单条提问最多 64 KiB。每次请求将本轮提问和最近最多 32 轮完整问答（合计 256 KiB，按 UTF-8 字节计）发往当前配置的服务，切换服务地址前请注意历史内容。只有账号本人可查阅；服务端以明文保存问答，请勿粘贴未经授权的案件材料。输出需标记 AI 生成，供律师复核。
 
@@ -139,7 +139,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 2. `GET /ai/runs/{runID}/events` 使用 `text/event-stream` 连接。
 3. 事件名包括：`run.started`、`reasoning.delta`、`message.delta`、`agent.event`、`run.completed`、`run.failed`。
 4. 事件有递增 `id`；断线重连时带 `Last-Event-ID`。重连前服务端重新鉴权，撤销协作后不能继续得到该案件的事件。
-5. `reasoning.delta` 是分析过程事件，不要默认展示为最终法律意见。只展示最终 `message.delta` 聚合结果，并标记“AI 生成，待律师复核”。
+5. `reasoning.delta` 仅表示思考状态，`agent.event` 只返回工具名、调用 ID 和返回状态。正文使用 `message.delta.text`，收到 `run.completed` 后以 `content` 为准，并标记“AI 生成，待律师复核”。
 6. `public_search` 必须显式传 `publicSearchConfirmed: true`；案件材料不会因启用搜索自动发送。
 7. 连接结束时查询 `GET /ai/runs/{runID}`。失败时流可能直接关闭，不保证收到失败事件。取消生效时，运行状态为 `failed`，错误码为 `AI_CANCELLED`。
 

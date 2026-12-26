@@ -17,27 +17,30 @@ import (
 )
 
 type chatSession struct {
-	ID        uuid.UUID `json:"id"`
-	Title     string    `json:"title"`
-	Turns     int       `json:"turns"`
-	Busy      bool      `json:"busy"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	ID        uuid.UUID  `json:"id"`
+	Title     string     `json:"title"`
+	Turns     int        `json:"turns"`
+	Busy      bool       `json:"busy"`
+	CreatedAt time.Time  `json:"createdAt"`
+	UpdatedAt time.Time  `json:"updatedAt"`
+	PinnedAt  *time.Time `json:"pinnedAt"`
 }
 
-const chatColumns = `id,title,turns,coalesce(lease_until>now(),false),created_at,updated_at`
+const chatColumns = `id,title,turns,coalesce(lease_until>now(),false),created_at,updated_at,pinned_at`
 
 func (c *chatSession) scan(row pgx.Row) error {
-	return row.Scan(&c.ID, &c.Title, &c.Turns, &c.Busy, &c.CreatedAt, &c.UpdatedAt)
+	return row.Scan(&c.ID, &c.Title, &c.Turns, &c.Busy, &c.CreatedAt, &c.UpdatedAt, &c.PinnedAt)
 }
 
 type chatTurn struct {
-	Turn         int       `json:"turn"`
-	Question     string    `json:"question"`
-	Answer       string    `json:"answer"`
-	Model        string    `json:"model"`
-	FinishReason string    `json:"finishReason"`
-	CreatedAt    time.Time `json:"createdAt"`
+	Turn         int            `json:"turn"`
+	Question     string         `json:"question"`
+	Answer       string         `json:"answer"`
+	Model        string         `json:"model"`
+	FinishReason string         `json:"finishReason"`
+	CreatedAt    time.Time      `json:"createdAt"`
+	Sources      []chatSource   `json:"sources"`
+	Attachments  []aiAttachment `json:"attachments"`
 }
 
 func chatIDParam(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
@@ -82,7 +85,7 @@ func (a *API) listChats(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.DB.Query(r.Context(), `SELECT `+chatColumns+` FROM chat_sessions WHERE user_id=$1 ORDER BY updated_at DESC,id DESC LIMIT $2 OFFSET $3`, user.ID, limit+1, offset)
+	rows, err := a.DB.Query(r.Context(), `SELECT `+chatColumns+` FROM chat_sessions WHERE user_id=$1 ORDER BY pinned_at DESC NULLS LAST,updated_at DESC,id DESC LIMIT $2 OFFSET $3`, user.ID, limit+1, offset)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -157,12 +160,15 @@ func (a *API) renameChat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	title, ok := chatTitle(w, r, true)
+	input, ok := readConversationUpdate(w, r)
 	if !ok {
 		return
 	}
 	var c chatSession
-	if err := c.scan(a.DB.QueryRow(r.Context(), `UPDATE chat_sessions SET title=$3,updated_at=now() WHERE user_id=$1 AND id=$2 RETURNING `+chatColumns, user.ID, id, title)); err != nil {
+	if err := c.scan(a.DB.QueryRow(r.Context(), `UPDATE chat_sessions SET title=coalesce($3,title),
+		updated_at=CASE WHEN $3::text IS NULL THEN updated_at ELSE now() END,
+		pinned_at=CASE WHEN $4::boolean IS NULL THEN pinned_at WHEN $4 THEN coalesce(pinned_at,now()) ELSE NULL END
+		WHERE user_id=$1 AND id=$2 RETURNING `+chatColumns, user.ID, id, input.Title, input.Pinned)); err != nil {
 		chatDBError(w, r, err)
 		return
 	}
@@ -203,7 +209,7 @@ func (a *API) chatHistory(w http.ResponseWriter, r *http.Request) {
 		chatDBError(w, r, err)
 		return
 	}
-	rows, err := a.DB.Query(r.Context(), `SELECT t.turn,t.question,t.answer,t.model,t.finish_reason,t.created_at FROM chat_turns t JOIN chat_sessions c ON c.id=t.chat_id WHERE c.user_id=$1 AND c.id=$2 AND t.turn>$3 AND t.turn<=$4 ORDER BY t.turn LIMIT $5`, user.ID, id, after, c.Turns, limit)
+	rows, err := a.DB.Query(r.Context(), `SELECT t.turn,t.question,t.answer,t.model,t.finish_reason,t.created_at,t.sources,t.attachments FROM chat_turns t JOIN chat_sessions c ON c.id=t.chat_id WHERE c.user_id=$1 AND c.id=$2 AND t.turn>$3 AND t.turn<=$4 ORDER BY t.turn LIMIT $5`, user.ID, id, after, c.Turns, limit)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -258,12 +264,23 @@ func (a *API) sendChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Message  string `json:"message"`
-		Stream   bool   `json:"stream"`
-		Thinking string `json:"thinking"`
+		Message               string      `json:"message"`
+		Stream                bool        `json:"stream"`
+		Thinking              string      `json:"thinking"`
+		WebSearch             bool        `json:"webSearch"`
+		PublicSearchConfirmed bool        `json:"publicSearchConfirmed"`
+		AttachmentIDs         []uuid.UUID `json:"attachmentIds"`
 	}
 	if err := decodeChatInput(w, r, &in); err != nil || strings.TrimSpace(in.Message) == "" || strings.ContainsRune(in.Message, 0) || len(in.Message) > 64<<10 || !contains([]string{"", "none", "low", "high", "max"}, in.Thinking) {
 		writeError(w, r, 400, "INVALID_REQUEST", "invalid message or thinking mode")
+		return
+	}
+	if len(in.AttachmentIDs) > 10 {
+		writeError(w, r, 400, "INVALID_REQUEST", "too many attachments")
+		return
+	}
+	if in.WebSearch && !in.PublicSearchConfirmed {
+		writeError(w, r, 400, "PUBLIC_SEARCH_CONFIRMATION_REQUIRED", "confirm built-in web search")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -335,7 +352,24 @@ func (a *API) sendChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, 401, "UNAUTHENTICATED", "account is disabled")
 		return
 	}
-	resp, err := a.requestChat(ctx, base, key, model, thinking, history, in.Stream)
+	files, err := a.resolveAIAttachments(ctx, user.ID, base, in.AttachmentIDs)
+	if errors.Is(err, errAttachmentUnavailable) {
+		writeError(w, r, 422, "AI_ATTACHMENT_UNAVAILABLE", err.Error())
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if len(files) > 0 && model != attachmentModel {
+		writeError(w, r, 422, "AI_ATTACHMENT_MODEL_REQUIRED", "attachments require deepseek-flash")
+		return
+	}
+	if in.WebSearch && (!officialDeepSeek(base) || model != attachmentModel) {
+		writeError(w, r, 422, "CHAT_SEARCH_UNAVAILABLE", "built-in web search requires official DeepSeek and deepseek-flash")
+		return
+	}
+	resp, err := a.requestChat(ctx, base, key, model, thinking, history, in.Stream, files, in.WebSearch)
 	if err != nil {
 		writeError(w, r, 502, "CHAT_UPSTREAM_ERROR", "could not reach DeepSeek")
 		return
@@ -371,7 +405,12 @@ func (a *API) sendChat(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, r, status, code, "chat could not be completed")
 	}
-	t := chatTurn{Question: in.Message, Model: model}
+	t := chatTurn{Question: in.Message, Model: model, Sources: []chatSource{}, Attachments: files}
+	var annotations []chatAnnotation
+	var searchStarted func() error
+	if in.WebSearch {
+		searchStarted = func() error { return emit("search.started", struct{}{}) }
+	}
 	if in.Stream {
 		if !strings.EqualFold(strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0]), "text/event-stream") {
 			writeError(w, r, 502, "CHAT_RESPONSE_INVALID", "expected DeepSeek event stream")
@@ -382,9 +421,11 @@ func (a *API) sendChat(w http.ResponseWriter, r *http.Request) {
 		if emit("chat.started", map[string]any{"chatId": id, "model": model}) != nil {
 			return
 		}
-		t.Answer, t.FinishReason, err = readChatStream(resp.Body, func(text string) error { return emit("message.delta", map[string]string{"text": text}) })
+		t.Answer, t.FinishReason, err = readChatStreamProgress(resp.Body,
+			func(text string) error { return emit("message.delta", map[string]string{"text": text}) },
+			func() error { return emit("thinking.started", struct{}{}) }, searchStarted, &annotations)
 	} else {
-		t.Answer, t.FinishReason, err = readChatReply(resp.Body)
+		t.Answer, t.FinishReason, err = readChatReplyWithCitations(resp.Body, &annotations)
 	}
 	if errors.Is(err, errChatRefused) {
 		fail(422, "CHAT_REFUSED")
@@ -394,13 +435,16 @@ func (a *API) sendChat(w http.ResponseWriter, r *http.Request) {
 		fail(502, "CHAT_RESPONSE_INVALID")
 		return
 	}
+	if in.WebSearch {
+		t.Answer, t.Sources = annotateChatAnswer(t.Answer, annotations)
+	}
 	err = a.DB.QueryRow(ctx, `WITH completed AS (
  UPDATE chat_sessions c SET turns=turns+1,updated_at=now(),generation=NULL,lease_until=NULL,
  title=CASE WHEN title='' THEN left($4::text,40) ELSE title END
  WHERE c.id=$1 AND c.user_id=$2 AND c.generation=$3 AND c.lease_until>now()
  AND EXISTS(SELECT 1 FROM users WHERE id=$2 AND status='active') RETURNING id,turns
- ) INSERT INTO chat_turns(chat_id,turn,question,answer,model,finish_reason)
- SELECT id,turns,$5,$6,$7,$8 FROM completed RETURNING turn,created_at`, id, user.ID, token, strings.Join(strings.Fields(in.Message), " "), in.Message, t.Answer, t.Model, t.FinishReason).Scan(&t.Turn, &t.CreatedAt)
+ ) INSERT INTO chat_turns(chat_id,turn,question,answer,model,finish_reason,sources,attachments)
+ SELECT id,turns,$5,$6,$7,$8,$9,$10 FROM completed RETURNING turn,created_at`, id, user.ID, token, strings.Join(strings.Fields(in.Message), " "), in.Message, t.Answer, t.Model, t.FinishReason, mustJSON(t.Sources), mustJSON(files)).Scan(&t.Turn, &t.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			fail(409, "CHAT_CHANGED")
@@ -411,6 +455,9 @@ func (a *API) sendChat(w http.ResponseWriter, r *http.Request) {
 	}
 	saved = true
 	if in.Stream {
+		if in.WebSearch && emit("search.completed", map[string]any{"sources": t.Sources, "answer": t.Answer}) != nil {
+			return
+		}
 		_ = emit("chat.completed", map[string]any{"turn": t.Turn, "finishReason": t.FinishReason, "createdAt": t.CreatedAt})
 		return
 	}

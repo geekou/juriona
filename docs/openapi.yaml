@@ -244,7 +244,7 @@ paths:
     get:
       tags: [Chat]
       security: [{bearerAuth: []}]
-      summary: 按更新时间倒序列出我的聊天
+      summary: 列出我的聊天，置顶会话优先，其余按更新时间倒序
       parameters:
         - {in: query, name: offset, schema: {type: integer, minimum: 0, default: 0}}
         - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
@@ -271,12 +271,12 @@ paths:
     patch:
       tags: [Chat]
       security: [{bearerAuth: []}]
-      summary: 重命名我的聊天
+      summary: 重命名或置顶我的聊天
       requestBody:
         required: true
         content:
           application/json:
-            schema: {type: object, additionalProperties: false, required: [title], properties: {title: {type: string, minLength: 1, maxLength: 120}}}
+            schema: {$ref: '#/components/schemas/ConversationUpdate'}
       responses:
         '200': {description: 已更新, content: {application/json: {schema: {$ref: '#/components/schemas/ChatSession'}}}}
         '400': {$ref: '#/components/responses/Error'}
@@ -308,11 +308,12 @@ paths:
     post:
       tags: [Chat]
       security: [{bearerAuth: []}]
-      summary: 发送文本，直接返回 JSON 或 SSE
+      summary: 发送对话消息，可附临时材料或明确授权公开检索，返回 JSON 或 SSE
       description: |
-        每轮使用当前用户 /me/ai-profile 中启用的 HTTPS 地址、模型与密钥。仅发送本次文本及最近 32 轮完整问答（文本合计不超过 256 KiB），无工具、案件或 Agent 记忆。最长等候 10 分钟。
-        stream=true 在本次 POST 返回 SSE。chat.started 含 chatId、model；message.delta 含 text；chat.completed 含 turn、finishReason、createdAt，表示已保存；chat.failed 含 code、requestId，应丢弃临时文本。没有事件重放，断线先查询历史。
-        409 可能为 CHAT_BUSY、CHAT_PROFILE_REQUIRED、CHAT_PROFILE_INVALID 或 CHAT_CHANGED。422 CHAT_REFUSED 表示拒答。502 包括 CHAT_KEY_REJECTED、CHAT_BALANCE_REQUIRED、CHAT_UPSTREAM_ERROR、CHAT_RESPONSE_INVALID。503 CHAT_KEY_UNAVAILABLE 表示密钥读取失败。
+        每轮使用当前用户 /me/ai-profile 中启用的 HTTPS 地址、模型与密钥。最近最多 32 轮完整问答仅回放文本（合计不超过 256 KiB），不带案件、Agent 记忆或旧附件。
+        webSearch 需要 publicSearchConfirmed=true，并使用官方 DeepSeek 的 deepseek-flash。Juriona 在模型请求中声明 deepseek_web_search，由模型决定是否联网。临时附件须由当前账号上传。最长等候 10 分钟。
+        stream=true 在本次 POST 返回 SSE：chat.started、search.started、thinking.started、message.delta、search.completed（含 answer 和 sources）、chat.completed 或 chat.failed。只有启用搜索时返回 search.completed。chat.completed 表示已保存；没有事件重放，断线先查询历史。
+        422 可为 CHAT_REFUSED、CHAT_SEARCH_UNAVAILABLE、AI_ATTACHMENT_UNAVAILABLE 或 AI_ATTACHMENT_MODEL_REQUIRED。
       requestBody:
         required: true
         content:
@@ -345,6 +346,59 @@ paths:
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
+  /ai/models:
+    get:
+      tags: [AI]
+      security: [{bearerAuth: []}]
+      summary: Agent 可选模型及账户默认模型、思考强度
+      description: 对第三方兼容地址仅列账号配置的模型；对官方 DeepSeek 同时列出 Juriona 支持的 DeepSeek Flash 和 V4 Pro。选择仅影响单次运行。
+      responses:
+        '200':
+          description: 可用模型
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [defaultModel, thinkingDefault, items]
+                properties:
+                  defaultModel: {type: string}
+                  thinkingDefault: {type: string, enum: [none, low, high, max]}
+                  items:
+                    type: array
+                    items: {type: object, required: [id, attachments], properties: {id: {type: string}, attachments: {type: boolean}}}
+        '401': {$ref: '#/components/responses/Error'}
+  /ai/attachments:
+    post:
+      tags: [AI, Chat]
+      security: [{bearerAuth: []}]
+      summary: 确认并上传临时聊天附件
+      description: 单文件最大 8 MiB。转发到当前账户配置的 DeepSeek Files API，保留 1 小时。不归档到案件，返回的 ID 只属于当前用户。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, confirmed]
+              properties:
+                file: {type: string, format: binary, description: JPG JPEG PNG GIF WebP PDF DOCX PPTX XLSX TXT MD CSV 或 JSON}
+                confirmed: {type: string, enum: ['true'], description: 已明确确认发送给外部文件服务}
+      responses:
+        '201': {description: 附件已准备完成, content: {application/json: {schema: {$ref: '#/components/schemas/AITemporaryAttachment'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+  /ai/attachments/{attachmentID}:
+    parameters: [{in: path, name: attachmentID, required: true, schema: {type: string, format: uuid}}]
+    delete:
+      tags: [AI, Chat]
+      security: [{bearerAuth: []}]
+      summary: 撤销临时附件在 Juriona 中的引用
+      description: 立即使该 ID 无法用于新的请求，DeepSeek 端仍按上传时设置的一小时有效期清理。
+      responses: {'204': {description: 已撤销}, '400': {$ref: '#/components/responses/Error'}, '401': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /ai/sessions:
     get: {tags: [AI], security: [{bearerAuth: []}], summary: 当前律师的 AI 会话, responses: {'200': {$ref: '#/components/responses/List'}}}
     post:
@@ -353,6 +407,45 @@ paths:
       summary: '新建 AI 会话'
       requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {caseId: {type: string, format: uuid}, title: {type: string}}}}}}
       responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+  /ai/sessions/{sessionID}:
+    parameters: [{in: path, name: sessionID, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      tags: [AI]
+      security: [{bearerAuth: []}]
+      summary: 重命名或置顶自己的 Agent 会话
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConversationUpdate'}}}}
+      responses: {'200': {description: 已更新，返回 id、title、updatedAt 和 pinnedAt}, '400': {$ref: '#/components/responses/Error'}, '401': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+    delete:
+      tags: [AI]
+      security: [{bearerAuth: []}]
+      summary: 删除自己的 Agent 会话及运行记录
+      description: 删除会话、消息、运行、流式事件及运行上下文。队列中或执行中的运行需要先结束或取消（AI_SESSION_BUSY）。案件及账户级记忆独立保留。
+      responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '401': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}
+  /ai/sessions/{sessionID}/messages:
+    parameters: [{in: path, name: sessionID, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [AI]
+      security: [{bearerAuth: []}]
+      summary: 按时间升序读取 Agent 已完成的问答
+      parameters:
+        - {in: query, name: offset, schema: {type: integer, minimum: 0, default: 0}}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: 问答分页，不包括工具原始数据或推理文本
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items: {type: object, properties: {runId: {type: string, format: uuid}, question: {type: string}, answer: {type: string}, model: {type: string}, createdAt: {type: string, format: date-time}}}
+                  hasMore: {type: boolean}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
   /ai/sessions/{sessionID}/runs:
     post:
       tags: [AI]
@@ -360,14 +453,14 @@ paths:
       summary: '提交 AI 运行到后台队列'
       parameters: [{in: path, name: sessionID, required: true, schema: {type: string, format: uuid}}]
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AIRunInput'}}}}
-      responses: {'202': {description: 运行已入队, content: {application/json: {schema: {$ref: '#/components/schemas/AIRunAccepted'}}}}, '404': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '422': {$ref: '#/components/responses/Error'}}
+      responses: {'202': {description: 运行已入队, content: {application/json: {schema: {$ref: '#/components/schemas/AIRunAccepted'}}}}, '404': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '422': {$ref: '#/components/responses/Error'}}
       description: '提交后由 Worker 执行。用 runId 查询运行、订阅事件或取消，用 jobId 查询通用队列。eventsUrl 已包含 /api/v1。'
   /ai/runs/{runID}/events:
     get:
       tags: [AI]
       security: [{bearerAuth: []}]
       summary: 'SSE 流式事件'
-      description: '使用 Last-Event-ID 续传。事件包括 run.started、agent.event、reasoning.delta、message.delta、run.completed 和 run.failed。流提前关闭时查询运行详情确认状态及错误码。'
+      description: '使用 Last-Event-ID 续传。reasoning.delta 仅表示状态；agent.event 仅返回工具调用名称、ID 或返回状态，不返回参数和工具原文。message.delta 含 text；run.completed 含最终 content。流提前关闭时查询运行详情。'
       parameters: [{in: path, name: runID, required: true, schema: {type: string, format: uuid}}, {in: header, name: Last-Event-ID, schema: {type: string}}]
       responses: {'200': {description: 按 sequence 顺序输出事件，连接结束后查询运行状态。, content: {text/event-stream: {schema: {type: string}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /search:
@@ -568,6 +661,32 @@ components:
         message: {type: string, minLength: 1, description: 非空文本，最多 65536 个 UTF-8 字节}
         stream: {type: boolean, default: false}
         thinking: {type: string, enum: [none, low, high, max], description: 省略时使用账号 thinkingDefault，none 关闭思考。仅返回最终回答正文。}
+        webSearch: {type: boolean, default: false, description: 为官方 DeepSeek Flash 声明内置联网工具。}
+        publicSearchConfirmed: {type: boolean, description: 使用 webSearch 时必须是 true。}
+        attachmentIds: {type: array, maxItems: 10, uniqueItems: true, items: {type: string, format: uuid}, description: 当前账号已上传的临时附件，单次合计最多 24 MiB。}
+    AITemporaryAttachment:
+      type: object
+      required: [id, filename, byteSize, expiresAt]
+      properties:
+        id: {type: string, format: uuid}
+        filename: {type: string}
+        byteSize: {type: integer, format: int64, minimum: 1, maximum: 8388608}
+        expiresAt: {type: string, format: date-time}
+    ChatSource:
+      type: object
+      required: [number, title, url, snippet]
+      properties:
+        number: {type: integer, minimum: 1, maximum: 30}
+        title: {type: string}
+        url: {type: string, format: uri}
+        snippet: {type: string}
+    ConversationUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        title: {type: string, minLength: 1, maxLength: 120}
+        pinned: {type: boolean, description: true 置顶，false 取消置顶。}
     ChatSession:
       type: object
       required: [id, title, turns, busy, createdAt, updatedAt]
@@ -578,6 +697,7 @@ components:
         busy: {type: boolean}
         createdAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}
+        pinnedAt: {type: string, format: date-time, nullable: true}
     ChatTurn:
       type: object
       required: [turn, question, answer, model, finishReason, createdAt]
@@ -588,6 +708,8 @@ components:
         model: {type: string}
         finishReason: {type: string, enum: [stop, length], description: length 表示已达到生成长度限制}
         createdAt: {type: string, format: date-time}
+        sources: {type: array, items: {$ref: '#/components/schemas/ChatSource'}}
+        attachments: {type: array, items: {$ref: '#/components/schemas/AITemporaryAttachment'}}
     ChatList:
       type: object
       required: [items, hasMore]
@@ -605,7 +727,7 @@ components:
     RegisterRequest: {type: object, required: [invitationToken, email, displayName, password], properties: {invitationToken: {type: string}, email: {type: string, format: email}, displayName: {type: string}, password: {type: string, format: password, minLength: 10}}}
     CaseInput: {type: object, required: [title], properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation, enum: [litigation, consultation, preservation, filing, other], default: consultation}, stage: {type: string, example: intake, enum: [intake, preparation, trial, execution, closed], default: intake}, courtName: {type: string}, privateNotes: {type: string}}}
     ClientInput: {type: object, required: [name], properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other], default: individual}, phone: {type: string}, email: {type: string, description: 允许空字符串；非空时须为单个邮箱地址。}, address: {type: string}, notes: {type: string}}}
-    AIRunInput: {type: object, required: [message], properties: {message: {type: string}, thinking: {type: string, enum: [none, low, high, max], description: 省略时采用账号的 thinkingDefault。}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code], default: coordinator, description: trpc-agent-go 编排或 CLI Agent 模式}, externalScope: {type: string, enum: [none, public_search, approved_documents], default: none}, publicSearchConfirmed: {type: boolean, description: public_search 时必须为 true}, documentsConfirmed: {type: boolean, description: approved_documents 时必须为 true}, documentIds: {type: array, items: {type: string, format: uuid}, description: 仅用于 approved_documents，需确认并提供可访问的文档 ID。}}}
+    AIRunInput: {type: object, required: [message], properties: {message: {type: string}, model: {type: string, description: 从 GET /ai/models 选择。省略沿用账号默认值。}, thinking: {type: string, enum: [none, low, high, max], description: 省略时采用账号的 thinkingDefault。}, attachmentIds: {type: array, maxItems: 10, uniqueItems: true, items: {type: string, format: uuid}, description: 临时附件，要求 deepseek-flash。不能与 public_search 或 CLI Agent 同用。}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code], default: coordinator, description: trpc-agent-go 编排或 CLI Agent 模式}, externalScope: {type: string, enum: [none, public_search, approved_documents], default: none}, publicSearchConfirmed: {type: boolean, description: public_search 时必须为 true}, documentsConfirmed: {type: boolean, description: approved_documents 时必须为 true}, documentIds: {type: array, items: {type: string, format: uuid}, description: 仅用于 approved_documents，需确认并提供可访问的文档 ID。}}}
     FinancialEntryInput: {type: object, required: [entryType, amount, occurredOn], properties: {caseId: {type: string, format: uuid}, entryType: {type: string, enum: [income, expense]}, amount: {type: string}, currency: {type: string, example: CNY}, occurredOn: {type: string, format: date}, category: {type: string}, description: {type: string}}}
     MailDraftInput: {type: object, properties: {caseId: {type: string, format: uuid}, to: {type: array, items: {type: string, format: email}}, cc: {type: array, items: {type: string, format: email}}, subject: {type: string}, body: {type: string}}}
     MatterInput: {type: object, required: [matterType, title], properties: {matterType: {type: string, enum: [litigation, consultation, preservation, filing, other]}, title: {type: string}, status: {type: string, enum: [pending, completed, cancelled]}, dueDate: {type: string, format: date}}}
@@ -630,15 +752,15 @@ components:
     CaseUpdate: {type: object, properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation, enum: [litigation, consultation, preservation, filing, other]}, stage: {type: string, example: intake, enum: [intake, preparation, trial, execution, closed]}, courtName: {type: string}, privateNotes: {type: string}}}
     ClientUpdate: {type: object, properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other]}, phone: {type: string}, email: {type: string, description: 允许空字符串；非空时须为单个邮箱地址。}, address: {type: string}, notes: {type: string}}}
     PartyUpdate: {type: object, properties: {name: {type: string}, partyRole: {type: string}, clientId: {type: string, format: uuid}, necessaryData: {type: object}}}
-    MatterUpdate: {type: object, properties: {matterType: {type: string, enum: [litigation, consultation, preservation, filing, other]}, title: {type: string}, status: {type: string, enum: [pending, completed, cancelled]}, dueDate: {type: string, format: date}}}
+    MatterUpdate: {type: object, properties: {matterType: {type: string, enum: [litigation, consultation, preservation, filing, other]}, title: {type: string}, status: {type: string, enum: [pending, completed, cancelled]}, dueDate: {type: string, format: date, nullable: true, description: 省略时保留原值，传 null 清空截止日期。}}}
     FinancialEntryUpdate: {type: object, properties: {entryType: {type: string, enum: [income, expense]}, amount: {type: string}, currency: {type: string, example: CNY}, occurredOn: {type: string, format: date}, category: {type: string}, description: {type: string}}}
     BillItemUpdate: {type: object, properties: {description: {type: string}, quantity: {type: string, example: '1.00'}, unitAmount: {type: string, example: '1000.00'}}}
     CalendarEventInput: {type: object, required: [title], properties: {caseId: {type: string, format: uuid}, title: {type: string}, description: {type: string}, startsAt: {type: string, format: date-time}, endsAt: {type: string, format: date-time}, dueDate: {type: string, format: date}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
-    CalendarEventUpdate: {type: object, properties: {title: {type: string}, description: {type: string}, startsAt: {type: string, format: date-time}, endsAt: {type: string, format: date-time}, dueDate: {type: string, format: date}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
+    CalendarEventUpdate: {type: object, properties: {title: {type: string}, description: {type: string}, startsAt: {type: string, format: date-time}, endsAt: {type: string, format: date-time, nullable: true, description: 省略时保留原值，传 null 清空结束时间。}, dueDate: {type: string, format: date}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
     TaskInput: {type: object, required: [title], properties: {caseId: {type: string, format: uuid}, title: {type: string}, description: {type: string}, dueAt: {type: string, format: date-time}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
-    TaskUpdate: {type: object, properties: {title: {type: string}, description: {type: string}, dueAt: {type: string, format: date-time}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
+    TaskUpdate: {type: object, properties: {title: {type: string}, description: {type: string}, dueAt: {type: string, format: date-time, nullable: true, description: 省略时保留原值，传 null 清空截止时间。}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
     BillUpdate: {type: object, properties: {caseId: {type: string, format: uuid}, clientId: {type: string, format: uuid}, billNumber: {type: string}, currency: {type: string, example: CNY}, issuedOn: {type: string, format: date}, dueOn: {type: string, format: date}, notes: {type: string}, status: {type: string, enum: [draft, issued, void]}}}
-    AIRunAccepted: {type: object, required: [runId, jobId, status, agentMode, eventsUrl], properties: {runId: {type: string, format: uuid}, jobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}, status: {type: string, enum: [queued]}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code]}, eventsUrl: {type: string}}}
+    AIRunAccepted: {type: object, required: [runId, jobId, status, model, thinking, agentMode, eventsUrl], properties: {runId: {type: string, format: uuid}, jobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}, status: {type: string, enum: [queued]}, model: {type: string}, thinking: {type: string, enum: [none, low, high, max]}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code]}, eventsUrl: {type: string}}}
     AIRun: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, provider: {type: string}, model: {type: string}, agentMode: {type: string}, caseId: {type: string, format: uuid, nullable: true}, createdAt: {type: string, format: date-time}, startedAt: {type: string, format: date-time, nullable: true}, completedAt: {type: string, format: date-time, nullable: true}, errorCode: {type: string, nullable: true}, errorMessage: {type: string, nullable: true}}}
     AIRunCancellation: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, errorCode: {type: string, nullable: true}}}
     DocumentCreated: {type: object, properties: {id: {type: string, format: uuid}, versionId: {type: string, format: uuid}, size: {type: integer, format: int64}, sha256: {type: string}, scanStatus: {type: string, enum: [pending]}, scanJobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}}}

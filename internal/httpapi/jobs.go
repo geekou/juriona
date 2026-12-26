@@ -46,6 +46,9 @@ func (a *API) workerLoop(ctx context.Context) {
 				a.Logger.Error("claim background job", "error", err)
 			}
 		case <-cleanupTicker.C:
+			if _, err := a.DB.Exec(ctx, `DELETE FROM ai_temporary_attachments WHERE expires_at<=now()`); err != nil {
+				a.Logger.Error("cleanup temporary AI attachments", "error", err)
+			}
 			if err := a.cleanupExpiredExternalFiles(ctx); err != nil {
 				a.Logger.Error("cleanup expired external files", "error", err)
 			}
@@ -239,7 +242,9 @@ func (a *API) runAIRunJob(ctx context.Context, payload []byte) error {
 	var caseID *uuid.UUID
 	var status, agentMode, externalScope, modelName string
 	var accessSnapshot []byte
-	if err := a.DB.QueryRow(ctx, `SELECT session_id,user_id,case_id,status,agent_mode,external_scope,model,access_snapshot FROM ai_runs WHERE id=$1`, input.RunID).Scan(&sessionID, &userID, &caseID, &status, &agentMode, &externalScope, &modelName, &accessSnapshot); err != nil {
+	if err := a.DB.QueryRow(ctx, `SELECT session_id,user_id,case_id,status,agent_mode,external_scope,model,access_snapshot FROM ai_runs WHERE id=$1`, input.RunID).Scan(&sessionID, &userID, &caseID, &status, &agentMode, &externalScope, &modelName, &accessSnapshot); errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	if status == "running" {
@@ -268,13 +273,34 @@ func (a *API) runAIRunJob(ctx context.Context, payload []byte) error {
 		return err
 	}
 	var snapshot struct {
-		Documents []approvedDocument `json:"documents"`
-		Thinking  string             `json:"thinking"`
+		Documents     []approvedDocument `json:"documents"`
+		Thinking      string             `json:"thinking"`
+		AttachmentIDs []uuid.UUID        `json:"attachmentIds"`
 	}
 	if err := json.Unmarshal(accessSnapshot, &snapshot); err != nil {
 		return fmt.Errorf("invalid AI access snapshot: %w", err)
 	}
 	files := make([]runtimeFile, 0, len(snapshot.Documents))
+	if len(snapshot.AttachmentIDs) > 0 {
+		var base string
+		err := a.DB.QueryRow(ctx, `SELECT base_url FROM ai_profiles WHERE user_id=$1 AND provider='deepseek' AND enabled`, userID).Scan(&base)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return a.finishAIRun(ctx, input.RunID, "AI_ATTACHMENT_UNAVAILABLE", "DeepSeek profile is no longer available")
+		}
+		if err != nil {
+			return err
+		}
+		attachments, err := a.resolveAIAttachments(ctx, userID, base, snapshot.AttachmentIDs)
+		if errors.Is(err, errAttachmentUnavailable) {
+			return a.finishAIRun(ctx, input.RunID, "AI_ATTACHMENT_UNAVAILABLE", err.Error())
+		}
+		if err != nil {
+			return err
+		}
+		for _, file := range attachments {
+			files = append(files, runtimeFile{ProviderID: file.fileID, Filename: file.Filename, BaseURL: strings.TrimRight(base, "/")})
+		}
+	}
 	for _, document := range snapshot.Documents {
 		var valid bool
 		if err := a.DB.QueryRow(ctx,`SELECT EXISTS(SELECT FROM documents d JOIN document_versions v ON v.document_id=d.id JOIN ai_external_files f ON f.document_version_id=v.id WHERE d.id=$1 AND d.case_id=$2 AND d.owner_id=$3 AND d.deleted_at IS NULL AND v.id=$4 AND v.scan_status='passed' AND f.provider='deepseek' AND f.user_id=$3 AND f.provider_file_id=$5 AND f.deleted_at IS NULL AND (f.expires_at IS NULL OR f.expires_at>now()))`,document.DocumentID,caseID,userID,document.VersionID,document.ProviderFileID).Scan(&valid);err!=nil{return err}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,14 +12,34 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// Only an explicit JSON null clears a date on PATCH. Omitted fields and
+// legacy empty strings retain their previous no-op behavior.
+type dateInput struct {
+	value string
+	clear bool
+}
+
+func (d *dateInput) UnmarshalJSON(data []byte) error {
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value == nil {
+		*d = dateInput{clear: true}
+	} else {
+		*d = dateInput{value: *value}
+	}
+	return nil
+}
+
 type plannerInput struct {
 	CaseID      *uuid.UUID `json:"caseId"`
 	Title       string     `json:"title"`
 	Description string     `json:"description"`
 	StartsAt    string     `json:"startsAt"`
-	EndsAt      string     `json:"endsAt"`
+	EndsAt      dateInput  `json:"endsAt"`
 	DueDate     string     `json:"dueDate"`
-	DueAt       string     `json:"dueAt"`
+	DueAt       dateInput  `json:"dueAt"`
 	Visibility  string     `json:"visibility"`
 	Status      string     `json:"status"`
 }
@@ -81,7 +102,7 @@ func (a *API) createEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
 	}
-	endsAt, err := parseTime(input.EndsAt)
+	endsAt, err := parseTime(input.EndsAt.value)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
@@ -148,7 +169,7 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
 	}
-	endsAt, err := parseTime(input.EndsAt)
+	endsAt, err := parseTime(input.EndsAt.value)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
@@ -162,7 +183,7 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 	if startsAt != nil {
 		effectiveStartsAt = startsAt
 	}
-	if endsAt != nil {
+	if endsAt != nil || input.EndsAt.clear {
 		effectiveEndsAt = endsAt
 	}
 	if effectiveStartsAt != nil && effectiveEndsAt != nil && effectiveEndsAt.Before(*effectiveStartsAt) {
@@ -171,9 +192,15 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	var result pgconn.CommandTag
 	if resourceOwner == user.ID {
-		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),ends_at=COALESCE($4,ends_at),due_date=COALESCE($5,due_date),visibility=COALESCE(NULLIF($6,''),visibility),status=COALESCE(NULLIF($7,''),status),updated_at=now() WHERE id=$8 AND owner_id=$9`, input.Title, nullableString(input.Description), startsAt, endsAt, dueDate, input.Visibility, input.Status, eventID, user.ID)
+		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),
+			ends_at=CASE WHEN $10 THEN NULL ELSE COALESCE($4,ends_at) END,
+			due_date=COALESCE($5,due_date),visibility=COALESCE(NULLIF($6,''),visibility),status=COALESCE(NULLIF($7,''),status),updated_at=now() WHERE id=$8 AND owner_id=$9`,
+			input.Title, nullableString(input.Description), startsAt, endsAt, dueDate, input.Visibility, input.Status, eventID, user.ID, input.EndsAt.clear)
 	} else {
-		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),ends_at=COALESCE($4,ends_at),due_date=COALESCE($5,due_date),status=COALESCE(NULLIF($6,''),status),updated_at=now() WHERE id=$7`, input.Title, nullableString(input.Description), startsAt, endsAt, dueDate, input.Status, eventID)
+		result, err = a.DB.Exec(r.Context(), `UPDATE calendar_events SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),starts_at=COALESCE($3,starts_at),
+			ends_at=CASE WHEN $8 THEN NULL ELSE COALESCE($4,ends_at) END,
+			due_date=COALESCE($5,due_date),status=COALESCE(NULLIF($6,''),status),updated_at=now() WHERE id=$7`,
+			input.Title, nullableString(input.Description), startsAt, endsAt, dueDate, input.Status, eventID, input.EndsAt.clear)
 	}
 	if err != nil {
 		writeServerError(w, r, err)
@@ -236,7 +263,7 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
 	}
-	dueAt, err := parseTime(input.DueAt)
+	dueAt, err := parseTime(input.DueAt.value)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
@@ -288,16 +315,22 @@ func (a *API) updateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
 		return
 	}
-	dueAt, err := parseTime(input.DueAt)
+	dueAt, err := parseTime(input.DueAt.value)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_TIME", err.Error())
 		return
 	}
 	var result pgconn.CommandTag
 	if resourceOwner == user.ID {
-		result, err = a.DB.Exec(r.Context(), `UPDATE tasks SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),due_at=COALESCE($3,due_at),visibility=COALESCE(NULLIF($4,''),visibility),status=COALESCE(NULLIF($5,''),status),updated_at=now() WHERE id=$6 AND owner_id=$7`, input.Title, nullableString(input.Description), dueAt, input.Visibility, input.Status, taskID, user.ID)
+		result, err = a.DB.Exec(r.Context(), `UPDATE tasks SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),
+			due_at=CASE WHEN $8 THEN NULL ELSE COALESCE($3,due_at) END,
+			visibility=COALESCE(NULLIF($4,''),visibility),status=COALESCE(NULLIF($5,''),status),updated_at=now() WHERE id=$6 AND owner_id=$7`,
+			input.Title, nullableString(input.Description), dueAt, input.Visibility, input.Status, taskID, user.ID, input.DueAt.clear)
 	} else {
-		result, err = a.DB.Exec(r.Context(), `UPDATE tasks SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),due_at=COALESCE($3,due_at),status=COALESCE(NULLIF($4,''),status),updated_at=now() WHERE id=$5`, input.Title, nullableString(input.Description), dueAt, input.Status, taskID)
+		result, err = a.DB.Exec(r.Context(), `UPDATE tasks SET title=COALESCE(NULLIF($1,''),title),description=COALESCE($2,description),
+			due_at=CASE WHEN $6 THEN NULL ELSE COALESCE($3,due_at) END,
+			status=COALESCE(NULLIF($4,''),status),updated_at=now() WHERE id=$5`,
+			input.Title, nullableString(input.Description), dueAt, input.Status, taskID, input.DueAt.clear)
 	}
 	if err != nil {
 		writeServerError(w, r, err)

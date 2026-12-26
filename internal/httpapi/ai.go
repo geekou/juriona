@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 type aiSessionInput struct {
@@ -19,14 +22,15 @@ type aiSessionInput struct {
 }
 
 type aiRunInput struct {
-	Message               string   `json:"message"`
-	Thinking              string   `json:"thinking"`
-	AgentMode             string   `json:"agentMode"`
-	ExternalScope         string   `json:"externalScope"`
-	PublicSearchConfirmed bool     `json:"publicSearchConfirmed"`
-	DocumentIDs           []string `json:"documentIds"`
-	DocumentsConfirmed    bool     `json:"documentsConfirmed"`
-	Model                 string   `json:"-"`
+	Message               string      `json:"message"`
+	Thinking              string      `json:"thinking"`
+	AgentMode             string      `json:"agentMode"`
+	ExternalScope         string      `json:"externalScope"`
+	PublicSearchConfirmed bool        `json:"publicSearchConfirmed"`
+	DocumentIDs           []string    `json:"documentIds"`
+	DocumentsConfirmed    bool        `json:"documentsConfirmed"`
+	Model                 string      `json:"model"`
+	AttachmentIDs         []uuid.UUID `json:"attachmentIds"`
 }
 
 type aiProfileInput struct {
@@ -146,7 +150,7 @@ func nullableBytes(value []byte) any {
 
 func (a *API) listAISessions(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	rows, err := a.DB.Query(r.Context(), `SELECT id,case_id,coalesce(title,''),created_at,updated_at FROM ai_sessions WHERE user_id=$1 ORDER BY updated_at DESC LIMIT 100`, user.ID)
+	rows, err := a.DB.Query(r.Context(), `SELECT id,case_id,coalesce(title,''),created_at,updated_at,pinned_at FROM ai_sessions WHERE user_id=$1 ORDER BY pinned_at DESC NULLS LAST,updated_at DESC,id DESC LIMIT 100`, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -158,14 +162,15 @@ func (a *API) listAISessions(w http.ResponseWriter, r *http.Request) {
 		var caseID *uuid.UUID
 		var title string
 		var createdAt, updatedAt time.Time
-		if err := rows.Scan(&id, &caseID, &title, &createdAt, &updatedAt); err != nil {
+		var pinnedAt *time.Time
+		if err := rows.Scan(&id, &caseID, &title, &createdAt, &updatedAt, &pinnedAt); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
 		if caseID != nil && !a.caseAccessForOwnerOrCollaborator(r, user.ID, *caseID) {
 			continue
 		}
-		items = append(items, map[string]any{"id": id, "caseId": caseID, "title": title, "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, map[string]any{"id": id, "caseId": caseID, "title": title, "createdAt": createdAt, "updatedAt": updatedAt, "pinnedAt": pinnedAt})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -193,12 +198,25 @@ func (a *API) createAIRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_THINKING", "thinking must be none, low, high or max")
 		return
 	}
-	modelName, thinkingDefault := a.effectiveAISettings(r.Context(), user.ID)
+	modelName, thinkingDefault, models, err := a.aiModelOptions(r.Context(), user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	cli := input.AgentMode == string(agentModeCodex) || input.AgentMode == string(agentModeClaudeCode)
+	if input.Model != "" {
+		allowed := false
+		for _, model := range models {
+			allowed = allowed || model.ID == input.Model
+		}
+		if !allowed || cli {
+			writeError(w, r, 422, "AI_MODEL_UNAVAILABLE", "model is not available for this Agent run")
+			return
+		}
+		modelName = input.Model
+	}
 	if input.Thinking == "" {
 		input.Thinking = thinkingDefault
-	}
-	if modelName == "" {
-		modelName = a.Config.DeepSeekModel
 	}
 	input.Model = modelName
 	var caseID *uuid.UUID
@@ -213,6 +231,34 @@ func (a *API) createAIRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if input.ExternalScope == "" {
 		input.ExternalScope = "none"
+	}
+	if len(input.AttachmentIDs) > 0 {
+		if len(input.AttachmentIDs) > 10 || input.ExternalScope == "public_search" || cli {
+			writeError(w, r, 400, "INVALID_ATTACHMENT_SCOPE", "temporary attachments are not allowed in this run")
+			return
+		}
+		if modelName != attachmentModel {
+			writeError(w, r, 422, "AI_ATTACHMENT_MODEL_REQUIRED", "attachments require deepseek-flash")
+			return
+		}
+		var base string
+		err := a.DB.QueryRow(r.Context(), `SELECT base_url FROM ai_profiles WHERE user_id=$1 AND provider='deepseek' AND enabled`, user.ID).Scan(&base)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, r, 409, "CHAT_PROFILE_REQUIRED", "configure an enabled HTTPS DeepSeek profile")
+			return
+		}
+		if err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		if _, err := a.resolveAIAttachments(r.Context(), user.ID, base, input.AttachmentIDs); err != nil {
+			if errors.Is(err, errAttachmentUnavailable) {
+				writeError(w, r, 422, "AI_ATTACHMENT_UNAVAILABLE", err.Error())
+			} else {
+				writeServerError(w, r, err)
+			}
+			return
+		}
 	}
 	if input.ExternalScope != "none" && input.ExternalScope != "public_search" && input.ExternalScope != "approved_documents" {
 		writeError(w, r, http.StatusBadRequest, "INVALID_EXTERNAL_SCOPE", "externalScope is invalid")
@@ -238,7 +284,21 @@ func (a *API) createAIRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	err = tx.QueryRow(r.Context(), `INSERT INTO ai_runs(session_id,user_id,case_id,status,provider,model,access_snapshot,external_scope,agent_mode) VALUES($1,$2,$3,'queued','deepseek',$4,$5,$6,$7) RETURNING id`, sessionID, user.ID, caseID, modelName, mustJSON(map[string]any{"caseId": caseID, "userId": user.ID, "documents": snapshot, "agentMode": input.AgentMode, "thinking": input.Thinking}), input.ExternalScope, input.AgentMode).Scan(&runID)
+	var locked uuid.UUID
+	if err := tx.QueryRow(r.Context(), `SELECT id FROM ai_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE`, sessionID, user.ID).Scan(&locked); err != nil {
+		aiSessionLookupError(w, r, err)
+		return
+	}
+	var busy bool
+	if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT FROM ai_runs WHERE session_id=$1 AND status IN ('queued','running'))`, sessionID).Scan(&busy); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if busy {
+		writeError(w, r, 409, "AI_SESSION_BUSY", "this Agent session already has an active run")
+		return
+	}
+	err = tx.QueryRow(r.Context(), `INSERT INTO ai_runs(session_id,user_id,case_id,status,provider,model,access_snapshot,external_scope,agent_mode) VALUES($1,$2,$3,'queued','deepseek',$4,$5,$6,$7) RETURNING id`, sessionID, user.ID, caseID, modelName, mustJSON(map[string]any{"caseId": caseID, "userId": user.ID, "documents": snapshot, "attachmentIds": input.AttachmentIDs, "agentMode": input.AgentMode, "thinking": input.Thinking}), input.ExternalScope, input.AgentMode).Scan(&runID)
 	if err == nil {
 		_, err = tx.Exec(r.Context(), `INSERT INTO ai_messages(run_id,session_id,role,content) VALUES($1,$2,'user',$3)`, runID, sessionID, input.Message)
 	}
@@ -258,19 +318,7 @@ func (a *API) createAIRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.audit(r.Context(), &user.ID, "create", "ai_run", &runID, map[string]any{"session_id": sessionID, "external_scope": input.ExternalScope})
-	writeJSON(w, http.StatusAccepted, map[string]any{"runId": runID, "jobId": jobID, "status": "queued", "agentMode": input.AgentMode, "eventsUrl": "/api/v1/ai/runs/" + runID.String() + "/events"})
-}
-
-func (a *API) effectiveAISettings(ctx context.Context, userID uuid.UUID) (string, string) {
-	var modelName, thinking string
-	err := a.DB.QueryRow(ctx, `SELECT model,thinking_default FROM ai_profiles WHERE user_id=$1 AND provider='deepseek'`, userID).Scan(&modelName, &thinking)
-	if err != nil {
-		return a.Config.DeepSeekModel, "high"
-	}
-	if thinking == "" {
-		thinking = "high"
-	}
-	return modelName, thinking
+	writeJSON(w, http.StatusAccepted, map[string]any{"runId": runID, "jobId": jobID, "status": "queued", "model": modelName, "thinking": input.Thinking, "agentMode": input.AgentMode, "eventsUrl": "/api/v1/ai/runs/" + runID.String() + "/events"})
 }
 
 func (a *API) getAIRun(w http.ResponseWriter, r *http.Request) {
@@ -362,7 +410,6 @@ func (a *API) streamAIRun(w http.ResponseWriter, r *http.Request) {
 			writeServerError(w, r, err)
 			return
 		}
-		emitted := false
 		for rows.Next() {
 			var sequence int
 			var eventType string
@@ -372,16 +419,19 @@ func (a *API) streamAIRun(w http.ResponseWriter, r *http.Request) {
 				writeServerError(w, r, err)
 				return
 			}
-			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", sequence, eventType, data)
-			flusher.Flush()
 			lastID = sequence
-			emitted = true
+			if eventType, data = safeStoredAIEvent(eventType, data); eventType == "" {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", sequence, eventType, data); err != nil {
+				rows.Close()
+				return
+			}
+			flusher.Flush()
 		}
+		rowErr := rows.Err()
 		rows.Close()
-		if emitted && (status == "completed" || status == "failed") {
-			return
-		}
-		if status == "completed" || status == "failed" {
+		if rowErr != nil || status == "completed" || status == "failed" {
 			return
 		}
 		select {
@@ -391,7 +441,32 @@ func (a *API) streamAIRun(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-time.After(300 * time.Millisecond):
 		}
-		_ = a.DB.QueryRow(r.Context(), `SELECT status FROM ai_runs WHERE id=$1`, runID).Scan(&status)
+		if err := a.DB.QueryRow(r.Context(), `SELECT status FROM ai_runs WHERE id=$1`, runID).Scan(&status); err != nil {
+			return
+		}
+	}
+}
+
+func safeStoredAIEvent(kind string, data []byte) (string, []byte) {
+	switch kind {
+	case "reasoning.delta":
+		return kind, []byte(`{}`)
+	case "agent.event", "message.delta":
+		var payload struct {
+			Text    string         `json:"text"`
+			Choices []model.Choice `json:"choices"`
+		}
+		if json.Unmarshal(data, &payload) != nil {
+			return "", nil
+		}
+		if kind == "message.delta" && payload.Text != "" {
+			return kind, mustJSON(map[string]string{"text": payload.Text})
+		}
+		return aiResponseDisplayEvent(payload.Choices, kind == "message.delta")
+	case "run.started", "run.completed", "run.failed":
+		return kind, data
+	default:
+		return "", nil
 	}
 }
 
@@ -541,7 +616,10 @@ func (a *API) runAgentRuntime(ctx context.Context, runID, sessionID uuid.UUID, u
 		if contentDelta != "" {
 			sawPartialContent = true
 		}
-		if contentDelta == "" && !sawPartialContent && !evt.Response.IsPartial {
+		if choice.Delta.Role == model.RoleTool {
+			contentDelta = ""
+		}
+		if contentDelta == "" && !sawPartialContent && !evt.Response.IsPartial && choice.Message.Role != model.RoleTool {
 			contentDelta = choice.Message.Content
 		}
 		if contentDelta != "" {

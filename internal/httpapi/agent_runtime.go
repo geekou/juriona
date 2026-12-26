@@ -16,6 +16,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	openaiwire "github.com/openai/openai-go"
+	openaiopt "github.com/openai/openai-go/option"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/chainagent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/claudecode"
@@ -64,14 +66,15 @@ func validAgentMode(value string) bool {
 // by account, while the session and memory services persist through Juriona's
 // PostgreSQL-backed adapters below.
 type agentRuntime struct {
-	db            *pgxpool.Pool
-	config        func(ctx context.Context, userID uuid.UUID) (string, string, string, bool, error)
-	secrets       security.SecretManager
-	mu            sync.Mutex
-	runners       map[string]runner.Runner
-	storageRoot   string
-	toolSets      map[string][]tool.ToolSet
-	codeExecutors map[string]*sandbox.CodeExecutor
+	db              *pgxpool.Pool
+	config          func(ctx context.Context, userID uuid.UUID) (string, string, string, bool, error)
+	secrets         security.SecretManager
+	mu              sync.Mutex
+	runners         map[string]runner.Runner
+	storageRoot     string
+	toolSets        map[string][]tool.ToolSet
+	codeExecutors   map[string]*sandbox.CodeExecutor
+	providerOptions []openaiopt.RequestOption
 }
 
 // agentMode selects the framework's official orchestration strategy. The
@@ -95,13 +98,18 @@ const (
 )
 
 func newAgentRuntime(a *API) *agentRuntime {
+	var providerOptions []openaiopt.RequestOption
+	if a.chatTransport != nil {
+		providerOptions = append(providerOptions, openaiopt.WithHTTPClient(a.chatProviderClient(2*time.Minute)))
+	}
 	return &agentRuntime{
-		db:            a.DB,
-		runners:       make(map[string]runner.Runner),
-		secrets:       a.secretManager(),
-		storageRoot:   filepath.Join(a.Config.FileStorageDir, "agent-runtime"),
-		toolSets:      make(map[string][]tool.ToolSet),
-		codeExecutors: make(map[string]*sandbox.CodeExecutor),
+		db:              a.DB,
+		runners:         make(map[string]runner.Runner),
+		secrets:         a.secretManager(),
+		storageRoot:     filepath.Join(a.Config.FileStorageDir, "agent-runtime"),
+		toolSets:        make(map[string][]tool.ToolSet),
+		codeExecutors:   make(map[string]*sandbox.CodeExecutor),
+		providerOptions: providerOptions,
 		config: func(ctx context.Context, userID uuid.UUID) (string, string, string, bool, error) {
 			var baseURL, modelName string
 			var enabled bool
@@ -202,11 +210,12 @@ func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, run
 	if !validAgentMode(string(mode)) {
 		mode = agentModeCoordinator
 	}
-	cacheKey := userID.String() + ":" + string(mode)
+	baseURL = strings.TrimRight(baseURL, "/")
+	cacheKey := fmt.Sprintf("%s:%s:%s:%s:%x", userID, mode, modelName, baseURL, sha256.Sum256([]byte(apiKey)))
 	r.mu.Lock()
 	current := r.runners[cacheKey]
 	if current == nil {
-		current, err = r.newRunner(baseURL, modelName, apiKey, userID, mode)
+		current, err = r.newRunner(baseURL, modelName, apiKey, userID, mode, cacheKey)
 		if err == nil {
 			r.runners[cacheKey] = current
 		}
@@ -217,8 +226,20 @@ func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, run
 	}
 
 	message := model.NewUserMessage(input)
+	var providerFiles []runtimeFile
 	for _, file := range documentFiles {
-		message.AddFileIDWithName(file.ProviderID, file.Filename)
+		if file.BaseURL != "" && file.BaseURL != baseURL {
+			return nil, errAttachmentUnavailable
+		}
+		if cliMode {
+			message.AddFileIDWithName(file.ProviderID, file.Filename)
+		} else {
+			// Attachments go into this run's provider request, not durable runtime history.
+			providerFiles = append(providerFiles, file)
+		}
+	}
+	if len(providerFiles) > 0 {
+		ctx = context.WithValue(ctx, runtimeFilesKey{}, providerFiles)
 	}
 	options := []agent.RunOption{
 		agent.WithRequestID(runID),
@@ -232,13 +253,9 @@ func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, run
 			"thinking": map[string]string{"type": "disabled"},
 		}))
 	} else {
-		reasoning := thinking
-		if reasoning == "low" {
-			reasoning = "high"
-		}
 		options = append(options, agent.WithModelRequestExtraFields(map[string]any{
 			"thinking":         map[string]string{"type": "enabled"},
-			"reasoning_effort": reasoning,
+			"reasoning_effort": thinking,
 		}))
 	}
 	if externalScope == "public_search" {
@@ -252,12 +269,14 @@ func (r *agentRuntime) run(ctx context.Context, userID uuid.UUID, sessionID, run
 	return current.Run(ctx, userID.String(), sessionID, message, options...)
 }
 
-func (r *agentRuntime) newRunner(baseURL, modelName, apiKey string, userID uuid.UUID, mode agentMode) (runner.Runner, error) {
+func (r *agentRuntime) newRunner(baseURL, modelName, apiKey string, userID uuid.UUID, mode agentMode, cacheKey string) (runner.Runner, error) {
 	baseURL = strings.TrimRight(baseURL, "/")
 	modelClient := openai.New(modelName,
 		openai.WithAPIKey(apiKey),
 		openai.WithBaseURL(baseURL),
 		openai.WithVariant(openai.VariantDeepSeek),
+		openai.WithChatRequestCallback(addRuntimeAttachments),
+		openai.WithOpenAIOptions(r.providerOptions...),
 	)
 	memoryService := newRuntimeMemoryService(r.db, modelClient)
 	runtimeTools, toolSets, skillRepository := r.loadRuntimeTools(context.Background(), userID)
@@ -312,8 +331,8 @@ func (r *agentRuntime) newRunner(baseURL, modelName, apiKey string, userID uuid.
 			_ = codeExecutor.Close()
 			return nil, cliErr
 		}
-		r.toolSets[userID.String()+":"+string(mode)] = toolSets
-		r.codeExecutors[userID.String()+":"+string(mode)] = codeExecutor
+		r.toolSets[cacheKey] = toolSets
+		r.codeExecutors[cacheKey] = codeExecutor
 		return runner.NewRunner(runtimeAppName, cliAgent, runner.WithSessionService(newRuntimeSessionService(r.db)), runner.WithMemoryService(memoryService)), nil
 	}
 	if mode == agentModeClaudeCode {
@@ -332,8 +351,8 @@ func (r *agentRuntime) newRunner(baseURL, modelName, apiKey string, userID uuid.
 			_ = codeExecutor.Close()
 			return nil, cliErr
 		}
-		r.toolSets[userID.String()+":"+string(mode)] = toolSets
-		r.codeExecutors[userID.String()+":"+string(mode)] = codeExecutor
+		r.toolSets[cacheKey] = toolSets
+		r.codeExecutors[cacheKey] = codeExecutor
 		return runner.NewRunner(runtimeAppName, cliAgent, runner.WithSessionService(newRuntimeSessionService(r.db)), runner.WithMemoryService(memoryService)), nil
 	}
 	if mode == agentModeA2A {
@@ -399,8 +418,8 @@ func (r *agentRuntime) newRunner(baseURL, modelName, apiKey string, userID uuid.
 		// delegates through the normal transfer_to_agent/AgentTool surfaces.
 		root = coordinator
 	}
-	r.toolSets[userID.String()+":"+string(mode)] = toolSets
-	r.codeExecutors[userID.String()+":"+string(mode)] = codeExecutor
+	r.toolSets[cacheKey] = toolSets
+	r.codeExecutors[cacheKey] = codeExecutor
 	return runner.NewRunner(
 		runtimeAppName,
 		root,
@@ -527,15 +546,78 @@ func safeRuntimeName(value string) string {
 type runtimeFile struct {
 	ProviderID string
 	Filename   string
+	BaseURL    string
 }
 
-// persistRuntimeEvent stores the framework event as an application SSE event.
+type runtimeFilesKey struct{}
+
+func addRuntimeAttachments(ctx context.Context, request *openaiwire.ChatCompletionNewParams) {
+	files, _ := ctx.Value(runtimeFilesKey{}).([]runtimeFile)
+	if len(files) == 0 {
+		return
+	}
+	for i := len(request.Messages) - 1; i >= 0; i-- {
+		message := request.Messages[i].OfUser
+		if message == nil {
+			continue
+		}
+		content := make([]any, 0, len(files)+1)
+		if text := message.Content.OfString.Value; text != "" {
+			content = append(content, map[string]string{"type": "text", "text": text})
+		}
+		for _, part := range message.Content.OfArrayOfContentParts {
+			content = append(content, part)
+		}
+		for _, file := range files {
+			content = append(content, map[string]string{"type": "file", "file_id": file.ProviderID})
+		}
+		message.SetExtraFields(map[string]any{"content": content})
+		return
+	}
+}
+
+// Publish a display projection, not the SDK event (which can contain tool
+// arguments, raw outputs, reasoning, provider file IDs and runtime state).
+func aiResponseDisplayEvent(choices []model.Choice, partial bool) (string, []byte) {
+	if len(choices) == 0 {
+		return "", nil
+	}
+	choice := choices[0]
+	if partial && choice.Delta.ReasoningContent != "" {
+		return "reasoning.delta", []byte(`{}`)
+	}
+	if choice.Delta.Content != "" && choice.Delta.Role != model.RoleTool {
+		return "message.delta", mustJSON(map[string]string{"text": choice.Delta.Content})
+	}
+	for _, message := range []model.Message{choice.Message, choice.Delta} {
+		summary := make(map[string]any)
+		calls := make([]map[string]any, 0, len(message.ToolCalls))
+		for _, call := range message.ToolCalls {
+			if call.ID != "" {
+				calls = append(calls, map[string]any{"id": call.ID, "function": map[string]string{"name": call.Function.Name}})
+			}
+		}
+		if len(calls) > 0 {
+			summary["tool_calls"] = calls
+		}
+		if message.Role == model.RoleTool && message.ToolID != "" {
+			summary["role"], summary["tool_id"] = "tool", message.ToolID
+		}
+		if len(summary) > 0 {
+			return "agent.event", mustJSON(map[string]any{"choices": []map[string]any{{"message": summary}}})
+		}
+	}
+	return "", nil
+}
+
 func persistRuntimeEvent(ctx context.Context, db *pgxpool.Pool, runID uuid.UUID, evt *event.Event) error {
 	if evt == nil || evt.Response == nil || evt.IsRunnerCompletion() || evt.IsTerminalError() || evt.RunOutcome != nil {
 		return nil
 	}
-	data, err := json.Marshal(evt)
-	if err != nil { return err }
+	eventType, data := aiResponseDisplayEvent(evt.Response.Choices, evt.Response.IsPartial)
+	if eventType == "" {
+		return nil
+	}
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
@@ -544,14 +626,6 @@ func persistRuntimeEvent(ctx context.Context, db *pgxpool.Pool, runID uuid.UUID,
 	var locked uuid.UUID
 	if err := tx.QueryRow(ctx, `SELECT id FROM ai_runs WHERE id=$1 AND status='running' FOR UPDATE`, runID).Scan(&locked); err != nil {
 		return err
-	}
-	eventType := "agent.event"
-	if evt.Response.IsPartial {
-		if len(evt.Response.Choices) > 0 && evt.Response.Choices[0].Delta.ReasoningContent != "" {
-			eventType = "reasoning.delta"
-		} else {
-			eventType = "message.delta"
-		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO ai_run_events(run_id,sequence,event_type,data) SELECT $1::uuid,coalesce(max(sequence),0)+1,$2::text,$3::jsonb FROM ai_run_events WHERE run_id=$1`, runID, eventType, data); err != nil {
 		return err
@@ -782,7 +856,9 @@ func (s *runtimeSessionService) persist(ctx context.Context, sess *session.Sessi
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(ctx, `INSERT INTO agent_runtime_sessions(app_name,user_id,session_id,state,events,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(app_name,user_id,session_id) DO UPDATE SET state=EXCLUDED.state,events=EXCLUDED.events,updated_at=EXCLUDED.updated_at`, sess.AppName, sess.UserID, sess.ID, stateData, eventData, sess.CreatedAt, sess.UpdatedAt)
+	_, err = s.db.Exec(ctx, `INSERT INTO agent_runtime_sessions(app_name,user_id,session_id,state,events,created_at,updated_at)
+		SELECT $1,$2,$3,$4,$5,$6,$7 FROM ai_sessions WHERE id=$3::text::uuid AND user_id=$2 FOR KEY SHARE
+		ON CONFLICT(app_name,user_id,session_id) DO UPDATE SET state=EXCLUDED.state,events=EXCLUDED.events,updated_at=EXCLUDED.updated_at`, sess.AppName, sess.UserID, sess.ID, stateData, eventData, sess.CreatedAt, sess.UpdatedAt)
 	return err
 }
 

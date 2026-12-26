@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -123,6 +124,10 @@ func (a *API) uploadDeepSeekFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func uploadDeepSeekMultipart(ctx context.Context, endpoint, key, purpose, filename string, reader io.Reader) (string, error) {
+	return uploadDeepSeekFileWithTTL(ctx, externalHTTPClient(2*time.Minute), endpoint, key, purpose, filename, reader, 2592000)
+}
+
+func uploadDeepSeekFileWithTTL(ctx context.Context, client *http.Client, endpoint, key, purpose, filename string, reader io.Reader, seconds int) (string, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	if err := writer.WriteField("purpose", purpose); err != nil {
@@ -131,7 +136,7 @@ func uploadDeepSeekMultipart(ctx context.Context, endpoint, key, purpose, filena
 	if err := writer.WriteField("expires_after[anchor]", "created_at"); err != nil {
 		return "", err
 	}
-	if err := writer.WriteField("expires_after[seconds]", "2592000"); err != nil {
+	if err := writer.WriteField("expires_after[seconds]", strconv.Itoa(seconds)); err != nil {
 		return "", err
 	}
 	part, err := writer.CreateFormFile("file", filename)
@@ -150,7 +155,6 @@ func uploadDeepSeekMultipart(ctx context.Context, endpoint, key, purpose, filena
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	client := externalHTTPClient(2 * time.Minute)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err

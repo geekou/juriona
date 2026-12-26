@@ -11,10 +11,10 @@ import (
 )
 
 type matterInput struct {
-	MatterType string `json:"matterType"`
-	Title      string `json:"title"`
-	Status     string `json:"status"`
-	DueDate    string `json:"dueDate"`
+	MatterType string    `json:"matterType"`
+	Title      string    `json:"title"`
+	Status     string    `json:"status"`
+	DueDate    dateInput `json:"dueDate"`
 }
 
 func (a *API) listMatters(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +82,7 @@ func (a *API) createMatter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
 		return
 	}
-	dueDate, err := parseDate(input.DueDate)
+	dueDate, err := parseDate(input.DueDate.value)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", err.Error())
 		return
@@ -134,12 +134,14 @@ func (a *API) updateMatter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_STATUS", "status must be pending, completed or cancelled")
 		return
 	}
-	dueDate, err := parseDate(input.DueDate)
+	dueDate, err := parseDate(input.DueDate.value)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", err.Error())
 		return
 	}
-	result, err := a.DB.Exec(r.Context(), `UPDATE case_matters SET matter_type=COALESCE(NULLIF($1,''),matter_type),status=COALESCE(NULLIF($2,''),status),title=COALESCE(NULLIF($3,''),title),due_date=COALESCE($4,due_date),updated_at=now() WHERE id=$5 AND case_id=$6`, input.MatterType, input.Status, input.Title, dueDate, matterID, caseID)
+	result, err := a.DB.Exec(r.Context(), `UPDATE case_matters SET matter_type=COALESCE(NULLIF($1,''),matter_type),status=COALESCE(NULLIF($2,''),status),title=COALESCE(NULLIF($3,''),title),
+		due_date=CASE WHEN $7 THEN NULL ELSE COALESCE($4,due_date) END,updated_at=now() WHERE id=$5 AND case_id=$6`,
+		input.MatterType, input.Status, input.Title, dueDate, matterID, caseID, input.DueDate.clear)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
