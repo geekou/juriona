@@ -238,8 +238,21 @@ paths:
       security: [{bearerAuth: []}]
       summary: '上传案件文档'
       parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
-      requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}, title: {type: string}, visibility: {type: string, enum: [private, shared]}, downloadAllowed: {type: boolean}}}}}}
-      responses: {'201': {description: 文件已保存，异步扫描已排队, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentCreated'}}}}, '413': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}
+      requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}, title: {type: string}, folderId: {type: string, format: uuid}, visibility: {type: string, enum: [private, shared]}, downloadAllowed: {type: boolean}}}}}}
+      responses: {'201': {description: 文件已保存，异步扫描已排队, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentCreated'}}}}, '413': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+  /cases/{caseID}/document-folders:
+    parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [Documents]
+      security: [{bearerAuth: []}]
+      summary: 列出案件材料文件夹
+      responses: {'200': {$ref: '#/components/responses/List'}, '404': {$ref: '#/components/responses/Error'}}
+    post:
+      tags: [Documents]
+      security: [{bearerAuth: []}]
+      summary: 新建案件材料文件夹
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string, minLength: 1, maxLength: 120}}}}}}
+      responses: {'201': {description: 已创建，返回 id 和 name}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}
   /ai/chats:
     get:
       tags: [Chat]
@@ -499,8 +512,6 @@ paths:
     get: {tags: [AI], security: [{bearerAuth: []}], summary: 当前账号外发文件, responses: {'200': {$ref: '#/components/responses/List'}}}
   /ai/documents/{documentID}/external-file:
     post: {tags: [AI], security: [{bearerAuth: []}], summary: 显式确认后上传 DeepSeek 文件, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [confirmed], properties: {confirmed: {type: boolean, enum: [true]}, purpose: {type: string, default: text_recognition, enum: [text_recognition, rich_layout_recognition, user_data]}}}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/ExternalFileCreated'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '401': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}, '502': {$ref: '#/components/responses/Error'}}}
-  /ai/documents/{documentID}/ocr:
-    post: {tags: [AI], security: [{bearerAuth: []}], summary: 显式确认后创建 OCR 任务, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [confirmed], properties: {confirmed: {type: boolean, enum: [true]}, purpose: {type: string, default: text_recognition, enum: [text_recognition, rich_layout_recognition]}}}}}}, responses: {'202': {description: 已入队, content: {application/json: {schema: {$ref: '#/components/schemas/QueuedResource'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '401': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}, description: '用响应 id 查询 /ai/document-jobs/{jobID}。同一版本与用途已有排队或运行中任务时返回 409 OCR_ALREADY_RUNNING。'}
   /ai/document-jobs/{jobID}:
     get: {tags: [AI], security: [{bearerAuth: []}], summary: OCR/文档 AI 任务状态, parameters: [{in: path, name: jobID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: 文档识别结果与错误, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentAIJob'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /auth/logout:

@@ -142,7 +142,7 @@ func (a *API) runJob(ctx context.Context, jobID, leaseToken uuid.UUID, kind stri
 	case "file_scan":
 		err = a.runFileScanJob(workCtx, payload)
 	case "document_ocr":
-		err = a.runDocumentOCRJob(workCtx, payload)
+		err = errors.New("document OCR is no longer available")
 	case "ai_run":
 		err = a.runAIRunJob(workCtx, payload)
 	default:

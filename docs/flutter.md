@@ -82,6 +82,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 客户 | `GET/POST /clients`、`GET/PATCH /clients/{clientID}` |
 | 日程与待办 | `GET/POST /calendar-events`、`PATCH /calendar-events/{eventID}`、`GET/POST /tasks`、`PATCH /tasks/{taskID}` |
 | 文档 | `GET/POST /cases/{caseID}/documents`、`GET/PATCH /documents/{documentID}`、`POST /documents/{documentID}/versions`、`GET /documents/{documentID}/content` |
+| 案件材料文件夹 | `GET/POST /cases/{caseID}/document-folders`；上传时在 multipart 表单传可选的 `folderId`，材料列表返回该字段 |
 | 纯聊天 | `GET/POST /ai/chats`、`PATCH/DELETE /ai/chats/{chatID}`、`GET/POST /ai/chats/{chatID}/messages` |
 | Agent 会话与运行 | `GET/POST /ai/sessions`、`POST /ai/sessions/{sessionID}/runs`、`GET /ai/runs/{runID}`、`GET /ai/runs/{runID}/events`、`POST /ai/runs/{runID}/cancel` |
 | AI 配置与记忆 | `GET/PUT /me/ai-profile`、`GET/POST /me/ai-memories`、`DELETE /me/ai-memories/{memoryID}` |
@@ -99,7 +100,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 转写 | `GET/POST /transcriptions`、`GET/PATCH /transcriptions/{transcriptionID}`、`POST /transcriptions/{transcriptionID}/save` |
 | AI 提案 | `GET/POST /ai/write-proposals`、`POST /ai/write-proposals/{proposalID}/confirm` |
 | MCP 与 Skills | `GET /me/mcp-configs`、`PUT/DELETE /me/mcp-configs/{name}`、`GET /me/skill-configs`、`PUT/DELETE /me/skill-configs/{name}` |
-| AI 文档 | `POST /ai/documents/{documentID}/external-file`、`GET /ai/external-files`、`POST /ai/documents/{documentID}/ocr`、`GET /ai/document-jobs/{jobID}`、`DELETE /ai/external-files/{fileID}` |
+| AI 文档 | `POST /ai/documents/{documentID}/external-file`、`GET /ai/external-files`、`DELETE /ai/external-files/{fileID}`；`GET /ai/document-jobs/{jobID}` 可查询既有任务 |
 | 管理员：备份与恢复 | `GET /backups`、`GET /restores`、`POST /admin/backups`、`GET /admin/backups/{backupID}`、`POST /admin/restores`、`GET /admin/restores/{restoreID}`、`POST /admin/restores/{restoreID}/approve` |
 | 管理员：用户 | `POST /admin/invitations`、`GET /admin/users`、`PATCH /admin/users/{userID}/status`、`GET /admin/audit-events` |
 | 管理员：密钥 | `GET /admin/security/key`、`POST /admin/security/key/rotate` |
@@ -143,10 +144,9 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 6. `public_search` 必须显式传 `publicSearchConfirmed: true`；案件材料不会因启用搜索自动发送。
 7. 连接结束时查询 `GET /ai/runs/{runID}`。失败时流可能直接关闭，不保证收到失败事件。取消生效时，运行状态为 `failed`，错误码为 `AI_CANCELLED`。
 
-### 文档外发、OCR 与转写
+### 文档外发与转写
 
 - `POST /ai/documents/{documentID}/external-file` 上传文档；请求必须显式传 `confirmed: true`，`purpose` 可省略，默认 `text_recognition`（`text_recognition`、`rich_layout_recognition` 或 `user_data`）。
-- `POST /ai/documents/{documentID}/ocr` 创建 OCR 异步任务，要求 `confirmed: true`，`purpose` 仅支持 `text_recognition`（默认）和 `rich_layout_recognition`；把响应的 `id` 填入 `GET /ai/document-jobs/{jobID}` 查询状态和结果，`jobId` 仅用于 `GET /jobs/{jobID}`。
 - `GET /ai/external-files` 列出当前账号的 DeepSeek 文件；`DELETE /ai/external-files/{fileID}` 立即撤销远端文件并标记本地记录删除。文件默认 30 天后清理。
 - `externalScope: approved_documents` 只有在 `documentsConfirmed: true`、案件授权仍有效、文档扫描通过且已存在外发文件记录时才可使用。撤销案件协作后，新的 AI 请求和运行中的事件流都会停止访问案件材料。
 - `POST /transcriptions` 是 DeepSeek ASR 任务，使用 `multipart/form-data` 的 `file` 和 `confirmed=true` 字段，可附加 `caseId`（UUID）关联有权访问的案件；仅接受 WAV/Ogg Opus，最大 8 MiB。用返回的 `id` 调用 `GET /transcriptions/{transcriptionID}` 查询 `queued`、`running`、`completed` 或 `failed`。
@@ -193,7 +193,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 ## 异步任务和取消
 
-AI 运行、OCR、转写、导出、备份和恢复提交后返回 `202`，其中 `jobId` 用于 `GET /jobs/{jobID}`，业务详情需要 `runId`（AI 运行）或 `id`（其他资源）；客户端按退避策略轮询状态，处理 `queued`、`running`、`completed`、`failed`。AI 运行可调用 `POST /ai/runs/{runID}/cancel`。网络超时后不要自动创建第二个运行，优先查询原 ID。
+AI 运行、转写、导出、备份和恢复提交后返回 `202`，其中 `jobId` 用于 `GET /jobs/{jobID}`，业务详情需要 `runId`（AI 运行）或 `id`（其他资源）；客户端按退避策略轮询状态，处理 `queued`、`running`、`completed`、`failed`。AI 运行可调用 `POST /ai/runs/{runID}/cancel`。网络超时后不要自动创建第二个运行，优先查询原 ID。
 
 通用轮询建议：0.5 秒、1 秒、2 秒、4 秒，最大间隔 5 秒；达到客户端总超时后保留资源 ID，允许用户手动刷新。
 
@@ -204,7 +204,7 @@ AI 运行、OCR、转写、导出、备份和恢复提交后返回 `202`，其�
 - 日期：`YYYY-MM-DD` 字符串，不要按时间点解析后再本地化。
 - 金额/数量：字符串，例如 `"1000.00"`；服务端会拒绝超过两位小数的金额。
 - 可选 UUID、日期和时间：响应可能是 `null`，model 需要使用 nullable 字段。
-- `scanStatus`：`pending`、`passed`、`failed`；只有 `passed` 才显示预览、下载、OCR 或外发按钮。
+- `scanStatus`：`pending`、`passed`、`failed`；只有 `passed` 才显示预览、下载或外发按钮。
 - 任务状态通常为 `queued`、`running`、`completed`、`failed`；备份/恢复还可能返回 `succeeded`、`validating`。
 
 ## Agent SSE 客户端注意事项
