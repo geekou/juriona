@@ -220,6 +220,54 @@ type flkCatalogBatch struct {
 	HasMore     bool `json:"hasMore"`
 }
 
+type flkCatalogSyncJob struct {
+	JobID          uuid.UUID       `json:"jobId"`
+	Status         string          `json:"status"`
+	Progress       flkCatalogBatch `json:"progress"`
+	LastSyncedPage *int            `json:"lastSyncedPage"`
+	CanResume      bool            `json:"canResume"`
+	ErrorMessage   string          `json:"errorMessage"`
+	CreatedAt      time.Time       `json:"createdAt"`
+	CompletedAt    *time.Time      `json:"completedAt"`
+}
+
+func (a *API) legalCatalogSyncStatus(w http.ResponseWriter, r *http.Request) {
+	var localTotal int64
+	var jobID *uuid.UUID
+	var createdAt *time.Time
+	var job flkCatalogSyncJob
+	var payload []byte
+	err := a.DB.QueryRow(r.Context(), `
+		SELECT catalog.total,j.id,coalesce(j.status,''),j.payload,coalesce(j.error_message,''),j.created_at,j.completed_at
+		FROM (SELECT count(*) AS total FROM legal_documents WHERE flk_version_id IS NOT NULL) catalog
+		LEFT JOIN LATERAL (
+			SELECT id,status,payload,error_message,created_at,completed_at
+			FROM jobs WHERE kind='legal_catalog' ORDER BY created_at DESC,id DESC LIMIT 1
+		) j ON true`).Scan(&localTotal, &jobID, &job.Status, &payload, &job.ErrorMessage, &createdAt, &job.CompletedAt)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	var latest *flkCatalogSyncJob
+	if jobID != nil {
+		if err := json.Unmarshal(payload, &job.Progress); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		job.JobID = *jobID
+		job.CreatedAt = createdAt.UTC()
+		if job.Progress.PagesSynced > 0 {
+			lastPage := job.Progress.NextPage - 1
+			job.LastSyncedPage = &lastPage
+		}
+		job.CanResume = (job.Status == "failed" || job.Status == "completed") && job.Progress.HasMore &&
+			job.Progress.NextPage >= 1 && job.Progress.NextPage <= maxFLKCatalogPage
+		latest = &job
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"localTotal": localTotal, "latestJob": latest})
+}
+
 func (a *API) queueLegalCatalogBatch(w http.ResponseWriter, r *http.Request) {
 	if !a.Config.FLKEnabled {
 		writeError(w, r, http.StatusServiceUnavailable, "FLK_DISABLED", "FLK access is disabled")

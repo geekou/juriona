@@ -948,6 +948,24 @@ paths:
                   message: {type: string}
                   jobId: {type: string, format: uuid}
         '503': {$ref: '#/components/responses/Error'}
+  /admin/laws/sync/status:
+    get:
+      tags: [Admin, Legal]
+      security: [{bearerAuth: []}]
+      summary: 查询本地法规目录数量和最近一次批量同步进度
+      description: 无需 jobId。返回本地保存的官网目录版本数量，以及最近一次批量任务的状态和进度。从未发起批量同步时 latestJob 为 null。
+      responses:
+        '200':
+          description: 法规目录同步状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [localTotal, latestJob]
+                properties:
+                  localTotal: {type: integer, format: int64, minimum: 0, description: 本地已保存的官网目录版本总数，含历史版本和单页导入}
+                  latestJob: {$ref: '#/components/schemas/FLKCatalogSyncJob'}
+        '403': {$ref: '#/components/responses/Error'}
   /admin/navigation:
     get:
       tags: [Admin, Navigation]
@@ -1274,6 +1292,19 @@ components:
         synced: {type: integer, description: 已处理的目录记录数，包含对已有版本的更新}
         total: {type: integer, description: 官网返回的条目总数，首次成功同步后才返回}
         hasMore: {type: boolean, description: 按最近一次成功结果判断是否还有下一页}
+    FLKCatalogSyncJob:
+      type: object
+      nullable: true
+      required: [jobId, status, progress, lastSyncedPage, canResume, errorMessage, createdAt, completedAt]
+      properties:
+        jobId: {type: string, format: uuid}
+        status: {type: string, enum: [queued, running, completed, failed]}
+        progress: {$ref: '#/components/schemas/FLKCatalogProgress'}
+        lastSyncedPage: {type: integer, nullable: true, description: 本次任务最后成功处理的页；尚未成功处理任何页时为 null}
+        canResume: {type: boolean, description: 最近任务已停止且尚有可继续同步的页}
+        errorMessage: {type: string}
+        createdAt: {type: string, format: date-time}
+        completedAt: {type: string, format: date-time, nullable: true}
     Job: {type: object, properties: {id: {type: string, format: uuid}, kind: {type: string}, status: {type: string}, attempts: {type: integer}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}, progress: {$ref: '#/components/schemas/FLKCatalogProgress'}}}
     Transcription: {type: object, properties: {id: {type: string, format: uuid}, caseId: {type: string, format: uuid, nullable: true}, provider: {type: string}, status: {type: string}, transcript: {type: string, nullable: true}, externalSent: {type: boolean}, createdAt: {type: string, format: date-time}, updatedAt: {type: string, format: date-time}, errorMessage: {type: string, nullable: true}}}
     DocumentAIJob: {type: object, properties: {id: {type: string, format: uuid}, documentId: {type: string, format: uuid}, versionId: {type: string, format: uuid}, kind: {type: string}, purpose: {type: string}, provider: {type: string}, status: {type: string}, result: {}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}}}

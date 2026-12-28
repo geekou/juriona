@@ -93,7 +93,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 邮件草稿 | `GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent` |
 | 冲突检查 | `POST /conflict-checks` |
 | 财务 | `GET/POST /financial-entries`、`PATCH /financial-entries/{entryID}`、`GET /finance/summary` |
-| 法规 | `GET /laws`、`GET /laws/{lawID}`、`POST /laws/{lawID}/download`、`GET /laws/{lawID}/content`、`GET/POST /cases/{caseID}/law-links`；管理员：`POST /admin/laws/sync`、`POST /admin/laws/sync/batch` |
+| 法规 | `GET /laws`、`GET /laws/{lawID}`、`POST /laws/{lawID}/download`、`GET /laws/{lawID}/content`、`GET/POST /cases/{caseID}/law-links`；管理员：`POST /admin/laws/sync`、`POST /admin/laws/sync/batch`、`GET /admin/laws/sync/status` |
 | 资讯与模板 | `GET /news`、`GET /templates`、`GET /templates/{templateID}` |
 | 计算器 | `POST /calculators/{kind}/calculate` |
 | 作业与导出 | `GET/POST /exports`、`GET /exports/{exportID}`、`GET /exports/{exportID}/content`、`GET /jobs/{jobID}` |
@@ -194,6 +194,8 @@ API 和 Worker 默认启用法规目录同步和原版下载。使用前需应�
 有管理权限的账号调用 `POST /admin/laws/sync/batch`（例如 `{"pageSize":100}`）一次提交目录同步。Worker 每页完成后至少间隔 3 秒再请求下一页，只导入目录元数据。可用 `q` 限定搜索词、`maxPages` 限定本次页数；省略时同步该查询的所有页，最多到第 10000 页。`POST /admin/laws/sync` 仍可手动导入单页。
 
 批量接口返回 `jobId`，轮询 `GET /jobs/{jobID}` 查看 `status` 和 `progress`。`pagesSynced` 是已处理页数，`synced` 是已处理条目数，`nextPage` 是下一页。`queued` 也可能表示正在等待下一页的限速间隔。
+
+打开同步页面时先请求 `GET /admin/laws/sync/status`，无需本地保存 `jobId`。`localTotal` 是本地已保存的官网目录版本总数，含历史版本和单页导入；`latestJob` 是最近一次批量任务，未同步过时为 `null`。批次中的 `progress.synced` 包含更新已有版本的条数，`progress.total` 是官网返回的该次查询总数（首个成功页之后才有）。用 `lastSyncedPage` 显示最后成功页；`canResume` 为 `true` 时显示「继续同步」，并按下面的续跑规则提交。任务为 `queued` 或 `running` 时可继续轮询其 `jobId`。
 
 | 场景 | 客户端处理 |
 | --- | --- |

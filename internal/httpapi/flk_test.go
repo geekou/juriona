@@ -223,7 +223,16 @@ func TestFLKCatalogBatch(t *testing.T) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	const path = "/admin/laws/sync/batch"
+	const statusPath = "/admin/laws/sync/status"
+	lawyer := testUser(t, a, "lawyer")
+	callAPI(t, a, lawyer, http.MethodGet, statusPath, "", 403)
+	if initial := callAPI(t, a, admin, http.MethodGet, statusPath, "", 200); initial["latestJob"] != nil || initial["localTotal"] != float64(0) {
+		t.Fatalf("unexpected initial sync status: %v", initial)
+	}
 	job := callAPI(t, a, admin, http.MethodPost, path, `{"pageSize":1}`, 202)["jobId"].(string)
+	if latest := callAPI(t, a, admin, http.MethodGet, statusPath, "", 200)["latestJob"].(map[string]any); latest["jobId"] != job || latest["status"] != "queued" || latest["lastSyncedPage"] != nil || latest["canResume"] != false {
+		t.Fatalf("unexpected queued sync status: %v", latest)
+	}
 	duplicate := callAPI(t, a, admin, http.MethodPost, path, `{"pageSize":1}`, 409)
 	if duplicate["jobId"] != job {
 		t.Fatalf("conflict did not return the active job: %v", duplicate)
@@ -253,6 +262,13 @@ func TestFLKCatalogBatch(t *testing.T) {
 	}
 	work(job)
 	assertProgress(job, "failed", 2, 1)
+	newSession := testUser(t, a, "admin")
+	summary := callAPI(t, a, newSession, http.MethodGet, statusPath, "", 200)
+	latest := summary["latestJob"].(map[string]any)
+	progress := latest["progress"].(map[string]any)
+	if summary["localTotal"] != float64(1) || latest["jobId"] != job || latest["status"] != "failed" || latest["lastSyncedPage"] != float64(1) || latest["canResume"] != true || progress["nextPage"] != float64(2) || progress["total"] != float64(2) || progress["synced"] != float64(1) {
+		t.Fatalf("failed sync was not recoverable from status: %v", summary)
+	}
 	if requests != 2 {
 		t.Fatalf("unexpected number of requests: %d", requests)
 	}
@@ -264,4 +280,9 @@ func TestFLKCatalogBatch(t *testing.T) {
 	resumed := callAPI(t, a, admin, http.MethodPost, path, `{"page":2,"pageSize":1}`, 202)["jobId"].(string)
 	work(resumed)
 	assertProgress(resumed, "completed", 3, 1)
+	summary = callAPI(t, a, admin, http.MethodGet, statusPath, "", 200)
+	latest = summary["latestJob"].(map[string]any)
+	if summary["localTotal"] != float64(2) || latest["jobId"] != resumed || latest["status"] != "completed" || latest["lastSyncedPage"] != float64(2) || latest["canResume"] != false {
+		t.Fatalf("resume did not update sync status: %v", summary)
+	}
 }

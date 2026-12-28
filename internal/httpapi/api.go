@@ -235,6 +235,7 @@ func (a *API) Routes() http.Handler {
 		r.Post("/api/v1/admin/invitations", a.createInvitation)
 	r.Post("/api/v1/admin/laws/sync", a.syncLegalCatalog)
 	r.Post("/api/v1/admin/laws/sync/batch", a.queueLegalCatalogBatch)
+	r.Get("/api/v1/admin/laws/sync/status", a.legalCatalogSyncStatus)
 		r.Get("/api/v1/admin/navigation", a.listDefaultNavigation)
 		r.Post("/api/v1/admin/navigation", a.createNavigation(true))
 		r.Put("/api/v1/admin/navigation/order", a.reorderNavigation(true))
