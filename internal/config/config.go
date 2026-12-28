@@ -79,7 +79,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	flkEnabled, err := strconv.ParseBool(envString("JURIONA_FLK_ENABLED", "false"))
+	flkEnabled, err := strconv.ParseBool(envString("JURIONA_FLK_ENABLED", "true"))
 	if err != nil {
 		return Config{}, fmt.Errorf("JURIONA_FLK_ENABLED must be a boolean")
 	}

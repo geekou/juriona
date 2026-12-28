@@ -878,7 +878,7 @@ paths:
       tags: [Admin, Legal]
       security: [{bearerAuth: []}]
       summary: 从国家法律法规数据库同步一页公开目录
-      description: 需开启 JURIONA_FLK_ENABLED。只同步目录元数据；相同版本重复同步不会新增记录。
+      description: 默认可用，设置 JURIONA_FLK_ENABLED=false 可关闭。只同步目录元数据；相同版本重复同步不会新增记录。
       requestBody:
         required: true
         content:
@@ -911,7 +911,7 @@ paths:
       tags: [Admin, Legal]
       security: [{bearerAuth: []}]
       summary: 提交法规目录批量同步
-      description: 开启 JURIONA_FLK_ENABLED 后，Worker 逐页导入，每页完成后至少间隔 3 秒。同一时间只运行一个批量任务。只导入目录，官网请求失败时停止并保留已同步页。
+      description: 默认可用，设置 JURIONA_FLK_ENABLED=false 可关闭。收到请求后，Worker 逐页导入，每页完成后至少间隔 3 秒。同一时间只运行一个批量任务。只导入目录，官网请求失败时停止并保留已同步页。
       requestBody:
         required: true
         content:

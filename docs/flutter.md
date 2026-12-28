@@ -189,7 +189,9 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 ## 法规目录与原版预览
 
-测试时在 API 和 Worker 上开启 `JURIONA_FLK_ENABLED=true`，并应用包括 `00023_flk_catalog_batch.sql` 在内的最新迁移。有管理权限的账号调用 `POST /admin/laws/sync/batch`（例如 `{"pageSize":100}`）一次提交目录同步。Worker 每页完成后至少间隔 3 秒再请求下一页，只导入目录元数据。可用 `q` 限定搜索词、`maxPages` 限定本次页数；省略时同步该查询的所有页，最多到第 10000 页。`POST /admin/laws/sync` 仍可手动导入单页。
+API 和 Worker 默认启用法规目录同步和原版下载。使用前需应用包括 `00023_flk_catalog_batch.sql` 在内的最新迁移。若已有 `.env` 显式设置 `JURIONA_FLK_ENABLED=false`，它仍会关闭官网请求；改为 `true` 或移除这一项后，重启 API 和 Worker 即可启用。服务启动不会主动同步目录。
+
+有管理权限的账号调用 `POST /admin/laws/sync/batch`（例如 `{"pageSize":100}`）一次提交目录同步。Worker 每页完成后至少间隔 3 秒再请求下一页，只导入目录元数据。可用 `q` 限定搜索词、`maxPages` 限定本次页数；省略时同步该查询的所有页，最多到第 10000 页。`POST /admin/laws/sync` 仍可手动导入单页。
 
 批量接口返回 `jobId`，轮询 `GET /jobs/{jobID}` 查看 `status` 和 `progress`。`pagesSynced` 是已处理页数，`synced` 是已处理条目数，`nextPage` 是下一页。`queued` 也可能表示正在等待下一页的限速间隔。
 
