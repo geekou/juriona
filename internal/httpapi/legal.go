@@ -15,6 +15,7 @@ import (
 func (a *API) listLegalDocuments(w http.ResponseWriter, r *http.Request) {
 	params := r.URL.Query()
 	query := strings.TrimSpace(params.Get("q"))
+	documentTypeFilter := strings.TrimSpace(params.Get("documentType"))
 	limit, offset := 200, 0
 	if raw := params.Get("limit"); raw != "" {
 		var err error
@@ -38,7 +39,8 @@ func (a *API) listLegalDocuments(w http.ResponseWriter, r *http.Request) {
 		       o.document_id IS NOT NULL
 		FROM legal_documents d LEFT JOIN legal_originals o ON o.document_id=d.id
 		WHERE ($1 = '' OR title ILIKE '%' || $1 || '%' OR document_number ILIKE '%' || $1 || '%')
-		ORDER BY coalesce(effective_on,published_on) DESC NULLS LAST, title,d.id LIMIT $2 OFFSET $3`, query, limit+1, offset)
+		  AND ($2 = '' OR d.document_type = $2)
+		ORDER BY coalesce(effective_on,published_on) DESC NULLS LAST, title,d.id LIMIT $3 OFFSET $4`, query, documentTypeFilter, limit+1, offset)
 	if err != nil {
 		writeServerError(w, r, err)
 		return

@@ -203,7 +203,7 @@ API 和 Worker 默认启用法规目录同步和原版下载。使用前需应�
 
 同步由管理员手动发起；服务不定时刷新目录。官网目录的页码可能在两次同步之间变化，续跑用于节省已经处理的页，无法替代从第 1 页完整刷新。
 
-1. 列表通过 `GET /laws?q=民法典&limit=20&offset=0` 搜索本地目录。`hasMore` 为 `true` 时继续分页。`sourceVersionId` 区分官网版本；以 `publishedOn`、`effectiveOn` 和 `validityStatus` 显示版本信息。
+1. 列表通过 `GET /laws?q=民法典&limit=20&offset=0` 搜索本地目录。可传 `documentType=法律` 或 `documentType=行政法规` 之类的类别，值使用目录条目返回的 `documentType`。类别精确匹配，可与 `q` 组合；查看全部时省略 `documentType`。服务端先筛选再分页，切换类别或关键词时把 `offset` 重置为 `0`，`hasMore` 为 `true` 时继续分页。`sourceVersionId` 区分官网版本；以 `publishedOn`、`effectiveOn` 和 `validityStatus` 显示版本信息。
 2. 用户点开后先请求 `GET /laws/{lawID}`。`original.status` 已是 `ready` 就直接预览；否则可发送 `POST /laws/{lawID}/download`（无请求体）。服务端已有文件时返回 `200`，排队或下载中返回 `202`，同一版本共享下载任务。官网有 PDF 时优先下载 PDF，只有 DOCX 时直接保存 DOCX 原文件。
 3. `202` 后轮询法规详情。`original.status` 变为 `ready` 时，带 Bearer token 请求 `original.previewUrl`（已含 `/api/v1`），按 `original.format`（`pdf` 或 `docx`）选择客户端阅读器。接口同时返回对应的 `Content-Type` 和文件扩展名。无法加请求头的阅读器可先由客户端请求文件字节，再以相应扩展名保存到临时目录并打开。预览接口支持 HTTP Range；`original.downloadedAt` 可用来显示下载时间。
 4. `failed` 时显示重试或打开官网；官网没有 PDF 或 DOCX、接口不可用或未开启时，可以直接打开 `sourceUrl`。已入库的 `articles` 照常返回，下载不会自动拆分或核验条文。同一法规的不同官网版本独立保存，案件引用仍用对应的本地版本 ID。

@@ -766,6 +766,7 @@ paths:
       summary: 搜索本地法规目录
       parameters:
         - {in: query, name: q, schema: {type: string}, description: 按法规标题或文号搜索}
+        - {in: query, name: documentType, schema: {type: string}, example: 行政法规, description: 精确匹配目录条目返回的法规类别。可与 q 结合，筛选后再分页；省略或留空时返回所有类别。}
         - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 200, default: 200}}
         - {in: query, name: offset, schema: {type: integer, minimum: 0, maximum: 1000000, default: 0}}
       responses:
