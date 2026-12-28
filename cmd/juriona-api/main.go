@@ -50,6 +50,16 @@ func main() {
 		logger.Error("configure secret manager", "error", err)
 		os.Exit(1)
 	}
+	bootstrapCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	created, err := db.EnsureInitialLawyer(bootstrapCtx, pool, cfg.InitialLawyerEmail, cfg.InitialLawyerPasswordFile)
+	cancel()
+	if err != nil {
+		logger.Error("initialize first lawyer", "error", err)
+		os.Exit(1)
+	}
+	if created {
+		logger.Info("created initial lawyer with management permission", "email", cfg.InitialLawyerEmail, "password_file", cfg.InitialLawyerPasswordFile)
+	}
 
 	api := &httpapi.API{DB: pool, Config: cfg, Logger: logger, Secrets: secretManager}
 	defer api.Close()

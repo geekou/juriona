@@ -50,7 +50,7 @@ func (a *API) createBackup(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) listBackups(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	if user.Role != "admin" {
+	if !user.IsAdmin {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "admin role is required")
 		return
 	}
@@ -81,7 +81,7 @@ func (a *API) getBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := currentUser(r.Context())
-	if user.Role != "admin" {
+	if !user.IsAdmin {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "admin role is required")
 		return
 	}
@@ -97,7 +97,7 @@ func (a *API) getBackup(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) createRestore(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	if user.Role != "admin" {
+	if !user.IsAdmin {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "admin role is required")
 		return
 	}
@@ -142,7 +142,7 @@ func (a *API) createRestore(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) listRestores(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	if user.Role != "admin" {
+	if !user.IsAdmin {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "admin role is required")
 		return
 	}
@@ -174,7 +174,7 @@ func (a *API) getRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := currentUser(r.Context())
-	if user.Role != "admin" {
+	if !user.IsAdmin {
 		writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "admin role is required")
 		return
 	}

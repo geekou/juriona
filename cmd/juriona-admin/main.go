@@ -17,7 +17,7 @@ import (
 
 func main() {
 	email := flag.String("email", "", "administrator email")
-	displayName := flag.String("display-name", "系统管理员", "administrator display name")
+	displayName := flag.String("display-name", "律师", "lawyer display name")
 	password := flag.String("password", "", "administrator password; at least 10 characters")
 	flag.Parse()
 	if strings.TrimSpace(*email) == "" || *password == "" {
@@ -41,11 +41,11 @@ func main() {
 	}
 	var id string
 	err = db.QueryRowContext(context.Background(), `
-		INSERT INTO users(email,display_name,password_hash,role,status)
-		VALUES($1,$2,$3,'admin','active')
+		INSERT INTO users(email,display_name,password_hash,role,status,is_admin)
+		VALUES($1,$2,$3,'lawyer','active',true)
 		RETURNING id`, strings.TrimSpace(*email), strings.TrimSpace(*displayName), hash).Scan(&id)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("created administrator %s (%s)\n", *email, id)
+	fmt.Printf("created lawyer with system management permission: %s (%s)\n", *email, id)
 }

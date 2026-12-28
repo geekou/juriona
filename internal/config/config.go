@@ -18,27 +18,30 @@ const (
 // environment in development and should be injected by a secret manager in
 // production.
 type Config struct {
-	HTTPAddr               string
-	DatabaseURL            string
-	FileStorageDir         string
-	BackupDir              string
-	OpenAPIDocURL          string
-	AccessTokenTTL         time.Duration
-	RefreshTokenTTL        time.Duration
-	InvitationTTL          time.Duration
-	MaxUploadBytes         int64
-	MaxMailAttachmentBytes int64
-	MaxMailMessageBytes    int64
-	CORSOrigins            []string
-	DeepSeekBaseURL        string
-	DeepSeekModel          string
-	EncryptionKey          string
-	SecretManagerMode      string
-	VaultAddress           string
-	VaultToken             string
-	VaultTransitKey        string
-	VaultNamespace         string
-	Environment            string
+	HTTPAddr                  string
+	DatabaseURL               string
+	FileStorageDir            string
+	BackupDir                 string
+	OpenAPIDocURL             string
+	AccessTokenTTL            time.Duration
+	RefreshTokenTTL           time.Duration
+	InvitationTTL             time.Duration
+	MaxUploadBytes            int64
+	MaxMailAttachmentBytes    int64
+	MaxMailMessageBytes       int64
+	CORSOrigins               []string
+	DeepSeekBaseURL           string
+	DeepSeekModel             string
+	EncryptionKey             string
+	SecretManagerMode         string
+	VaultAddress              string
+	VaultToken                string
+	VaultTransitKey           string
+	VaultNamespace            string
+	Environment               string
+	InitialLawyerEmail        string
+	InitialLawyerPasswordFile string
+	FLKEnabled                bool
 }
 
 func Load() (Config, error) {
@@ -76,29 +79,36 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	flkEnabled, err := strconv.ParseBool(envString("JURIONA_FLK_ENABLED", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("JURIONA_FLK_ENABLED must be a boolean")
+	}
 
 	return Config{
-		HTTPAddr:               envString("JURIONA_HTTP_ADDR", ":9852"),
-		DatabaseURL:            databaseURL,
-		FileStorageDir:         envString("JURIONA_FILE_STORAGE_DIR", "./data/files"),
-		BackupDir:              envString("JURIONA_BACKUP_DIR", "./data/backups"),
-		OpenAPIDocURL:          envString("JURIONA_OPENAPI_DOC_URL", "/openapi.yaml"),
-		AccessTokenTTL:         accessTTL,
-		RefreshTokenTTL:        refreshTTL,
-		InvitationTTL:          invitationTTL,
-		MaxUploadBytes:         maxUploadBytes,
-		MaxMailAttachmentBytes: attachmentLimit,
-		MaxMailMessageBytes:    messageLimit,
-		CORSOrigins:            splitCSV(envString("JURIONA_CORS_ORIGINS", "*")),
-		DeepSeekBaseURL:        envString("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
-		DeepSeekModel:          envString("DEEPSEEK_MODEL", "deepseek-flash"),
-		EncryptionKey:          envSecret("JURIONA_ENCRYPTION_KEY", "JURIONA_ENCRYPTION_KEY_FILE"),
-		SecretManagerMode:      secretManagerMode,
-		VaultAddress:           os.Getenv("VAULT_ADDR"),
-		VaultToken:             os.Getenv("VAULT_TOKEN"),
-		VaultTransitKey:        envString("VAULT_TRANSIT_KEY", "juriona"),
-		VaultNamespace:         os.Getenv("VAULT_NAMESPACE"),
-		Environment:            environment,
+		HTTPAddr:                  envString("JURIONA_HTTP_ADDR", ":9852"),
+		DatabaseURL:               databaseURL,
+		FileStorageDir:            envString("JURIONA_FILE_STORAGE_DIR", "./data/files"),
+		BackupDir:                 envString("JURIONA_BACKUP_DIR", "./data/backups"),
+		OpenAPIDocURL:             envString("JURIONA_OPENAPI_DOC_URL", "/openapi.yaml"),
+		AccessTokenTTL:            accessTTL,
+		RefreshTokenTTL:           refreshTTL,
+		InvitationTTL:             invitationTTL,
+		MaxUploadBytes:            maxUploadBytes,
+		MaxMailAttachmentBytes:    attachmentLimit,
+		MaxMailMessageBytes:       messageLimit,
+		CORSOrigins:               splitCSV(envString("JURIONA_CORS_ORIGINS", "*")),
+		DeepSeekBaseURL:           envString("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+		DeepSeekModel:             envString("DEEPSEEK_MODEL", "deepseek-flash"),
+		EncryptionKey:             envSecret("JURIONA_ENCRYPTION_KEY", "JURIONA_ENCRYPTION_KEY_FILE"),
+		SecretManagerMode:         secretManagerMode,
+		VaultAddress:              os.Getenv("VAULT_ADDR"),
+		VaultToken:                os.Getenv("VAULT_TOKEN"),
+		VaultTransitKey:           envString("VAULT_TRANSIT_KEY", "juriona"),
+		VaultNamespace:            os.Getenv("VAULT_NAMESPACE"),
+		Environment:               environment,
+		InitialLawyerEmail:        envString("JURIONA_INITIAL_LAWYER_EMAIL", "lawyer@juriona.local"),
+		InitialLawyerPasswordFile: envString("JURIONA_INITIAL_LAWYER_PASSWORD_FILE", "./data/initial-lawyer.secret"),
+		FLKEnabled:                flkEnabled,
 	}, nil
 }
 

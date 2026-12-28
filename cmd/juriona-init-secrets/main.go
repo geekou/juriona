@@ -17,15 +17,18 @@ func main() {
 	if err := os.MkdirAll(secretDirectory, 0o755); err != nil {
 		panic(err)
 	}
-	if err := ensureSecret("postgres-password", 24); err != nil {
+	if err := ensureSecret("postgres-password", 24, "postgres", 0o644); err != nil {
 		panic(err)
 	}
-	if err := ensureSecret("encryption-key", 32); err != nil {
+	if err := ensureSecret("encryption-key", 32, "postgres", 0o640); err != nil {
+		panic(err)
+	}
+	if err := ensureSecret("initial-lawyer-password", 24, "juriona", 0o640); err != nil {
 		panic(err)
 	}
 }
 
-func ensureSecret(name string, bytes int) error {
+func ensureSecret(name string, bytes int, groupName string, mode fs.FileMode) error {
 	path := filepath.Join(secretDirectory, name)
 	if _, err := os.Stat(path); err != nil && !os.IsNotExist(err) {
 		return err
@@ -44,17 +47,16 @@ func ensureSecret(name string, bytes int) error {
 			return err
 		}
 	}
-	if group, lookupErr := user.LookupGroup("postgres"); lookupErr == nil {
-		if gid, parseErr := strconv.Atoi(group.Gid); parseErr == nil {
-			_ = os.Chown(path, os.Getuid(), gid)
-		}
+	group, err := user.LookupGroup(groupName)
+	if err != nil {
+		return err
 	}
-	mode := fs.FileMode(0o640)
-	// The PostgreSQL service uses the official postgres image and therefore
-	// cannot join the application image's juriona group. Its password file
-	// must remain readable by that service; the encryption key stays group-only.
-	if name == "postgres-password" {
-		mode = 0o644
+	gid, err := strconv.Atoi(group.Gid)
+	if err != nil {
+		return err
+	}
+	if err := os.Chown(path, os.Getuid(), gid); err != nil {
+		return err
 	}
 	if err := os.Chmod(path, mode); err != nil {
 		return fmt.Errorf("chmod generated secret: %w", err)

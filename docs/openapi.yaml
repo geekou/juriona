@@ -23,6 +23,7 @@ tags:
   - name: Mail
   - name: Legal
   - name: Runtime
+  - name: Navigation
 paths:
   /auth/login:
     post:
@@ -147,37 +148,165 @@ paths:
     get:
       tags: [Cases]
       security: [{bearerAuth: []}]
-      summary: 权限范围内的工作台摘要
-      responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {activeCases: {type: integer}, pendingTasks: {type: integer}, pendingEvents: {type: integer}}}}}}}
+      summary: 权限范围内的工作台摘要与近期开庭
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [activeCases, pendingTasks, pendingEvents, upcomingHearings]
+                properties:
+                  activeCases: {type: integer}
+                  pendingTasks: {type: integer}
+                  pendingEvents: {type: integer}
+                  upcomingHearings:
+                    type: array
+                    description: 从当前时刻起未来 168 小时内，本人有权访问的进行中案件的开庭安排，按开庭时间升序返回。
+                    items:
+                      type: object
+                      required: [caseId, title, hearingAt, courtName, courtCaseNumber, courtDivision]
+                      properties:
+                        caseId: {type: string, format: uuid}
+                        title: {type: string}
+                        hearingAt: {type: string, format: date-time, description: 案件详情的开庭时间，以 UTC 返回}
+                        courtName: {type: string}
+                        courtCaseNumber: {type: string}
+                        courtDivision: {type: string}
+  /me/navigation:
+    get:
+      tags: [Navigation]
+      security: [{bearerAuth: []}]
+      summary: 读取本账号的常用导航
+      description: 返回管理员默认项和个人项，按本账号的排序返回。未自定义排序的项按默认导航顺序、再按个人项创建顺序排列。
+      parameters:
+        - {in: query, name: includeHidden, schema: {type: boolean, default: false}, description: 包含当前账号隐藏的导航}
+        - {in: query, name: favoritesOnly, schema: {type: boolean, default: false}, description: 只返回当前账号收藏的导航}
+      responses: {'200': {$ref: '#/components/responses/NavigationList'}}
+    post:
+      tags: [Navigation]
+      security: [{bearerAuth: []}]
+      summary: 添加个人导航
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NavigationCreate'}}}}
+      responses: {'201': {$ref: '#/components/responses/NavigationCreated'}, '400': {$ref: '#/components/responses/Error'}}
+  /me/navigation/order:
+    put:
+      tags: [Navigation]
+      security: [{bearerAuth: []}]
+      summary: 保存个人导航顺序
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NavigationOrder'}}}}
+      responses: {'204': {description: 已保存}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+  /me/navigation/{linkID}:
+    parameters: [{in: path, name: linkID, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      tags: [Navigation]
+      security: [{bearerAuth: []}]
+      summary: 编辑个人导航
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NavigationFields'}}}}
+      responses: {'204': {description: 已保存}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+    delete:
+      tags: [Navigation]
+      security: [{bearerAuth: []}]
+      summary: 删除个人导航或仅为自己隐藏默认导航
+      responses: {'204': {description: 已移除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+  /me/navigation/{linkID}/preferences:
+    parameters: [{in: path, name: linkID, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      tags: [Navigation]
+      security: [{bearerAuth: []}]
+      summary: 收藏或隐藏导航，也可取消收藏或恢复显示
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NavigationPreferences'}}}}
+      responses: {'204': {description: 已保存}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /cases:
     get:
       tags: [Cases]
       security: [{bearerAuth: []}]
       summary: 案件列表
       parameters:
-        - {in: query, name: q, schema: {type: string}}
+        - {in: query, name: q, description: 匹配案件名称、案由、内部编号或法院案号, schema: {type: string}}
         - {in: query, name: status, schema: {type: string}}
       responses: {'200': {$ref: '#/components/responses/List'}}
     post:
       tags: [Cases]
       security: [{bearerAuth: []}]
       summary: 新建案件
+      description: 可选择已有客户或同时新建客户，并一次登记多位当事人。案件、内联新建的客户及当事人一起保存。
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CaseInput'}}}}
-      responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}}
+      responses:
+        '201':
+          description: 已创建；有委托客户或当事人时同时返回其 ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: {type: string, format: uuid}
+                  clientId: {type: string, format: uuid}
+                  partyIds: {type: array, items: {type: string, format: uuid}}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /cases/options:
+    get:
+      tags: [Cases]
+      security: [{bearerAuth: []}]
+      summary: 新建案件选项
+      description: 案由和当事人角色为建议；仍可直接填写自定义文本。
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  categories: {type: array, items: {$ref: '#/components/schemas/CaseOption'}}
+                  proceedingTypes: {type: array, items: {$ref: '#/components/schemas/CaseOption'}}
+                  partyRoles: {type: array, items: {$ref: '#/components/schemas/CaseOption'}}
+                  causes: {type: array, items: {type: string}}
+  /cases/statistics:
+    get:
+      tags: [Cases]
+      security: [{bearerAuth: []}]
+      summary: 案件年度和月度数量统计
+      description: 按北京时间的案件创建时间统计本人有权访问的未删除案件，包含已结案和已归档案件。年度列表按年份升序，只返回有案件的年份；月度列表按所选年份的 1 至 12 月输出，空月份补 0。
+      parameters:
+        - {in: query, name: year, schema: {type: integer, minimum: 1, maximum: 9999}, description: 四位年份；省略时使用北京时间当前年份, example: 2026}
+      responses:
+        '200':
+          description: 年度汇总和所选年份的月度数量
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [year, timezone, yearly, monthly]
+                properties:
+                  year: {type: integer, example: 2026}
+                  timezone: {type: string, example: Asia/Shanghai}
+                  yearly:
+                    type: array
+                    items: {type: object, required: [year, count], properties: {year: {type: integer}, count: {type: integer, format: int64, minimum: 0}}}
+                  monthly:
+                    type: array
+                    minItems: 12
+                    maxItems: 12
+                    items: {type: object, required: [month, count], properties: {month: {type: integer, minimum: 1, maximum: 12}, count: {type: integer, format: int64, minimum: 0}}}
+        '400': {$ref: '#/components/responses/Error'}
   /cases/{caseID}:
     parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
     get:
       tags: [Cases]
       security: [{bearerAuth: []}]
-      summary: '案件详情；协作者不返回私人备注'
-      responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}
+      summary: 案件详情
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CaseDetail'}}}}, '404': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}
     patch:
       tags: [Cases]
       security: [{bearerAuth: []}]
-      summary: '更新案件；A 可更新私人备注，B 不可'
+      summary: 更新案件
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CaseUpdate'}}}}
-      responses: {'200': {description: OK}, '403': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
-      description: '仅案件所有者可更新。省略的字段保持原值，title 不能改为空白。'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CaseDetail'}}}}, '403': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+      description: 仅案件所有者可更新。省略字段保留原值；日期、开庭时间和客户关联可传 null 清除。新增或修改当事人请使用独立当事人接口。
   /cases/{caseID}/collaborators:
     parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
     get:
@@ -203,6 +332,8 @@ paths:
       tags: [Clients]
       security: [{bearerAuth: []}]
       summary: 当前律师的独立客户档案
+      parameters:
+        - {in: query, name: q, description: 按客户名称、电话或邮箱搜索, schema: {type: string}}
       responses: {'200': {$ref: '#/components/responses/List'}}
     post:
       tags: [Clients]
@@ -484,10 +615,28 @@ paths:
       parameters: [{in: query, name: q, required: true, schema: {type: string}}]
       responses: {'200': {$ref: '#/components/responses/List'}}
   /financial-entries:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 财务流水, responses: {'200': {$ref: '#/components/responses/List'}}}
+    get:
+      tags: [Finance]
+      security: [{bearerAuth: []}]
+      summary: 查询收支流水
+      description: 按发生日期倒序返回本人流水，最多 500 条。开始和结束日期均包含在筛选范围内。
+      parameters:
+        - {name: from, in: query, schema: {type: string, format: date}}
+        - {name: to, in: query, schema: {type: string, format: date}}
+        - {name: currency, in: query, schema: {type: string, example: CNY}}
+      responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}
     post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新增财务流水, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/FinancialEntryInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /finance/summary:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 财务汇总, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/FinanceSummary'}}}}, '400': {$ref: '#/components/responses/Error'}}, parameters: [{name: from, in: query, schema: {type: string, format: date}}, {name: to, in: query, schema: {type: string, format: date}}], description: from 和 to 默认为 UTC 当前日期前一个月与当天；from 晚于 to 时返回 400 INVALID_DATE_RANGE。}
+    get:
+      tags: [Finance]
+      security: [{bearerAuth: []}]
+      summary: 按发生日期汇总收支流水
+      description: from 和 to 默认为 UTC 当前日期前一个月与当天，包含首尾两天。balance 为收入减支出，不跨币种相加。
+      parameters:
+        - {name: from, in: query, schema: {type: string, format: date}}
+        - {name: to, in: query, schema: {type: string, format: date}}
+        - {name: currency, in: query, schema: {type: string, default: CNY}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/FinanceSummary'}}}}, '400': {$ref: '#/components/responses/Error'}}
   /calculators/{kind}/calculate:
     post:
       tags: [Finance]
@@ -533,6 +682,43 @@ paths:
   /clients/{clientID}:
     get: {tags: [Clients], security: [{bearerAuth: []}], summary: 客户详情, parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
     patch: {tags: [Clients], security: [{bearerAuth: []}], summary: 更新客户, parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ClientUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: 省略的字段保持原值，name 不能改为空白。}
+  /clients/{clientID}/cases:
+    get:
+      tags: [Clients]
+      security: [{bearerAuth: []}]
+      summary: 客户关联案件
+      description: 查询本人客户档案作为委托客户或案件当事人所关联的可访问案件。每案返回一次，按案件更新时间倒序，包含已结案案件。
+      parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '200':
+          description: 关联案件列表；没有关联时 items 为空数组
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  total: {type: integer, minimum: 0}
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, title, cause, status, stage, businessType, caseNumber, courtCaseNumber, courtName, updatedAt, isEngagementClient, partyRoles]
+                      properties:
+                        id: {type: string, format: uuid}
+                        title: {type: string}
+                        cause: {type: string}
+                        status: {type: string, enum: [active, closed, archived]}
+                        stage: {type: string}
+                        businessType: {type: string}
+                        caseNumber: {type: string}
+                        courtCaseNumber: {type: string}
+                        courtName: {type: string}
+                        updatedAt: {type: string, format: date-time}
+                        isEngagementClient: {type: boolean, description: 该客户是本案委托客户}
+                        partyRoles: {type: array, uniqueItems: true, items: {type: string}, description: 该客户在本案显式关联的当事人角色}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
   /calendar-events/{eventID}:
     patch: {tags: [Planner], security: [{bearerAuth: []}], summary: 更新日程, parameters: [{in: path, name: eventID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CalendarEventUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: 部分更新，传入的开始或结束时间会结合已有时间校验。结束早于开始返回 400 INVALID_TIME_RANGE。}
   /tasks/{taskID}:
@@ -573,27 +759,74 @@ paths:
     post: {tags: [Cases], security: [{bearerAuth: []}], summary: 当前权限范围内的利益冲突检索, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConflictCheckInput'}}}}, responses: {'201': {description: Completed, content: {application/json: {schema: {$ref: '#/components/schemas/ConflictCheck'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: 至少提供一个非空姓名。}
   /financial-entries/{entryID}:
     patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新财务流水, parameters: [{in: path, name: entryID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/FinancialEntryUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
-  /bills:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单列表（含应收、已收和未收金额）, responses: {'200': {$ref: '#/components/responses/List'}}}
-    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新建草稿账单, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillInput'}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/BillCreated'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}}
-  /bills/{billID}:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单详情、条目和付款, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
-    patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新账单或状态, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}}
-  /bills/{billID}/items:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
-    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 新增账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillItemInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}}}
-  /bills/{billID}/items/{itemID}:
-    patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: itemID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillItemUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
-    delete: {tags: [Finance], security: [{bearerAuth: []}], summary: 删除账单条目, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: itemID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
-  /bills/{billID}/payments:
-    get: {tags: [Finance], security: [{bearerAuth: []}], summary: 账单付款记录, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
-    post: {tags: [Finance], security: [{bearerAuth: []}], summary: 登记账单付款, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BillPaymentInput'}}}}, responses: {'201': {description: Created}, '409': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}}
-  /bills/{billID}/payments/{paymentID}:
-    delete: {tags: [Finance], security: [{bearerAuth: []}], summary: 删除账单付款并重算状态, parameters: [{in: path, name: billID, required: true, schema: {type: string, format: uuid}}, {in: path, name: paymentID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /laws:
-    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规库, parameters: [{in: query, name: q, schema: {type: string}}], responses: {'200': {$ref: '#/components/responses/List'}, '409': {$ref: '#/components/responses/Error'}}}
+    get:
+      tags: [Legal]
+      security: [{bearerAuth: []}]
+      summary: 搜索本地法规目录
+      parameters:
+        - {in: query, name: q, schema: {type: string}, description: 按法规标题或文号搜索}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 200, default: 200}}
+        - {in: query, name: offset, schema: {type: integer, minimum: 0, maximum: 1000000, default: 0}}
+      responses:
+        '200':
+          description: 已入库的法规目录，官网版本分别返回
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, hasMore]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/LegalCatalogEntry'}}
+                  hasMore: {type: boolean}
+        '400': {$ref: '#/components/responses/Error'}
   /laws/{lawID}:
-    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规正文和条文, parameters: [{in: path, name: lawID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    get:
+      tags: [Legal]
+      security: [{bearerAuth: []}]
+      summary: 法规版本详情、已入库条文和原版状态
+      parameters: [{in: path, name: lawID, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '200': {description: 可轮询 original.status 查看下载进度, content: {application/json: {schema: {$ref: '#/components/schemas/LegalCatalogDetail'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /laws/{lawID}/download:
+    post:
+      tags: [Legal]
+      security: [{bearerAuth: []}]
+      summary: 按需下载该版本的官方原版
+      description: 优先下载 PDF，官网未提供 PDF 时下载 DOCX 原文件。已缓存时立即返回；同一版本的进行中任务会复用。等待期间轮询法规详情。
+      parameters: [{in: path, name: lawID, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '200': {description: 官方原版已就绪, content: {application/json: {schema: {$ref: '#/components/schemas/LegalOriginal'}}}}
+        '202': {description: 已排队或下载中, content: {application/json: {schema: {$ref: '#/components/schemas/LegalOriginal'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /laws/{lawID}/content:
+    get:
+      tags: [Legal]
+      security: [{bearerAuth: []}]
+      summary: 获取缓存的官方原版供客户端预览
+      parameters:
+        - {in: path, name: lawID, required: true, schema: {type: string, format: uuid}}
+        - {in: header, name: Range, schema: {type: string}, example: bytes=0-1023}
+      responses:
+        '200':
+          description: 官方 PDF 或 DOCX 原文件
+          content:
+            application/pdf: {schema: {type: string, format: binary}}
+            application/vnd.openxmlformats-officedocument.wordprocessingml.document: {schema: {type: string, format: binary}}
+        '206':
+          description: 部分文件内容
+          content:
+            application/pdf: {schema: {type: string, format: binary}}
+            application/vnd.openxmlformats-officedocument.wordprocessingml.document: {schema: {type: string, format: binary}}
+            multipart/byteranges: {schema: {type: string, format: binary}}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '416': {description: 所请求的字节范围无效}
   /cases/{caseID}/law-links:
     get: {tags: [Legal], security: [{bearerAuth: []}], summary: 案件关联法规, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}}
     post: {tags: [Legal], security: [{bearerAuth: []}], summary: 关联法规条文, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/LawLinkInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}}
@@ -640,6 +873,112 @@ paths:
     get: {tags: [Admin], security: [{bearerAuth: []}], summary: 管理员可见恢复列表, responses: {'200': {$ref: '#/components/responses/List'}, '403': {$ref: '#/components/responses/Error'}}, description: 仅管理员可访问。}
   /admin/invitations:
     post: {tags: [Admin], security: [{bearerAuth: []}], summary: 创建律师邀请, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [email], properties: {email: {type: string, format: email}}}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/InvitationCreated'}}}}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
+  /admin/laws/sync:
+    post:
+      tags: [Admin, Legal]
+      security: [{bearerAuth: []}]
+      summary: 从国家法律法规数据库同步一页公开目录
+      description: 需开启 JURIONA_FLK_ENABLED。只同步目录元数据；相同版本重复同步不会新增记录。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                q: {type: string, description: 官网搜索词，省略时浏览目录}
+                page: {type: integer, minimum: 1, maximum: 10000, default: 1}
+                pageSize: {type: integer, minimum: 1, maximum: 100, default: 20}
+      responses:
+        '200':
+          description: 本页同步结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  page: {type: integer}
+                  pageSize: {type: integer}
+                  synced: {type: integer}
+                  total: {type: integer}
+                  hasMore: {type: boolean}
+        '400': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /admin/laws/sync/batch:
+    post:
+      tags: [Admin, Legal]
+      security: [{bearerAuth: []}]
+      summary: 提交法规目录批量同步
+      description: 开启 JURIONA_FLK_ENABLED 后，Worker 逐页导入，每页完成后至少间隔 3 秒。同一时间只运行一个批量任务。只导入目录，官网请求失败时停止并保留已同步页。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                q: {type: string, description: 官网搜索词，省略则按官网目录同步}
+                page: {type: integer, minimum: 1, maximum: 10000, default: 1}
+                pageSize: {type: integer, minimum: 1, maximum: 100, default: 100}
+                maxPages: {type: integer, minimum: 0, maximum: 10000, default: 0, description: 最多同步页数；0 表示同步至最后一页，最多到第 10000 页}
+      responses:
+        '202':
+          description: 已排队，使用 jobId 查询进度
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobId: {type: string, format: uuid}
+                  status: {type: string, enum: [queued]}
+                  progress: {$ref: '#/components/schemas/FLKCatalogProgress'}
+        '400': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409':
+          description: 已有批量同步任务，返回任务 ID（若任务刚好已结束可重新提交）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code: {type: string, enum: [FLK_SYNC_IN_PROGRESS]}
+                  message: {type: string}
+                  jobId: {type: string, format: uuid}
+        '503': {$ref: '#/components/responses/Error'}
+  /admin/navigation:
+    get:
+      tags: [Admin, Navigation]
+      security: [{bearerAuth: []}]
+      summary: 管理员查看全员默认导航
+      responses: {'200': {$ref: '#/components/responses/NavigationList'}, '403': {$ref: '#/components/responses/Error'}}
+    post:
+      tags: [Admin, Navigation]
+      security: [{bearerAuth: []}]
+      summary: 管理员添加全员默认导航
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NavigationCreate'}}}}
+      responses: {'201': {$ref: '#/components/responses/NavigationCreated'}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}
+  /admin/navigation/order:
+    put:
+      tags: [Admin, Navigation]
+      security: [{bearerAuth: []}]
+      summary: 管理员保存默认导航顺序
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NavigationOrder'}}}}
+      responses: {'204': {description: 已保存}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+  /admin/navigation/{linkID}:
+    parameters: [{in: path, name: linkID, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      tags: [Admin, Navigation]
+      security: [{bearerAuth: []}]
+      summary: 管理员编辑全员默认导航
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NavigationFields'}}}}
+      responses: {'204': {description: 已保存}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
+    delete:
+      tags: [Admin, Navigation]
+      security: [{bearerAuth: []}]
+      summary: 管理员删除全员默认导航
+      responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /admin/users:
     get: {tags: [Admin], security: [{bearerAuth: []}], summary: 用户列表, responses: {'200': {$ref: '#/components/responses/List'}, '403': {$ref: '#/components/responses/Error'}}}
   /admin/users/{userID}/status:
@@ -664,6 +1003,92 @@ components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer, bearerFormat: opaque}
   schemas:
+    LegalCatalogFields:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        title: {type: string}
+        documentType: {type: string}
+        issuingAuthority: {type: string}
+        documentNumber: {type: string}
+        sourceUrl: {type: string, description: 官网详情链接}
+        publishedOn: {type: string, format: date-time, nullable: true}
+        effectiveOn: {type: string, format: date-time, nullable: true}
+        expiredOn: {type: string, format: date-time, nullable: true}
+        validityStatus: {type: string}
+        verificationStatus: {type: string}
+        sourceVersionId: {type: string, nullable: true, description: 官网版本标识}
+        catalogSyncedAt: {type: string, format: date-time, nullable: true}
+    LegalCatalogEntry:
+      allOf:
+        - $ref: '#/components/schemas/LegalCatalogFields'
+        - type: object
+          properties:
+            originalReady: {type: boolean}
+    LegalCatalogDetail:
+      allOf:
+        - $ref: '#/components/schemas/LegalCatalogFields'
+        - type: object
+          properties:
+            summary: {type: string}
+            articles:
+              type: array
+              description: 已入库的结构化条文，官方原版文件不自动拆分
+              items:
+                type: object
+                properties:
+                  id: {type: string, format: uuid}
+                  articleNumber: {type: string}
+                  heading: {type: string}
+                  content: {type: string}
+            original: {$ref: '#/components/schemas/LegalOriginal'}
+    LegalOriginal:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, enum: [unavailable, not_downloaded, queued, running, failed, ready]}
+        format: {type: string, enum: [pdf, docx], description: ready 时返回，由客户端选择对应阅读器}
+        jobId: {type: string, format: uuid}
+        previewUrl: {type: string, description: 已含 /api/v1 前缀的原版预览路径}
+        downloadedAt: {type: string, format: date-time}
+        byteSize: {type: integer, format: int64}
+    NavigationFields:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        title: {type: string, minLength: 1, maxLength: 100, example: 国家法律法规数据库}
+        kind: {type: string, enum: [web, app]}
+        target: {type: string, maxLength: 2048, description: web 使用完整 HTTP(S) URL；app 使用以单个斜杠开头的站内路由，如 /cases。}
+    NavigationCreate:
+      description: title 和 target 必填；省略 kind 时使用 web。
+      allOf:
+        - $ref: '#/components/schemas/NavigationFields'
+        - type: object
+          required: [title, target]
+    NavigationLink:
+      type: object
+      required: [id, title, kind, target, isDefault, favorite, hidden]
+      properties:
+        id: {type: string, format: uuid}
+        title: {type: string}
+        kind: {type: string, enum: [web, app]}
+        target: {type: string}
+        isDefault: {type: boolean, description: 管理员发布的全员默认项}
+        favorite: {type: boolean, description: 当前账号是否收藏}
+        hidden: {type: boolean, description: 当前账号是否隐藏}
+    NavigationOrder:
+      type: object
+      required: [ids]
+      properties:
+        ids: {type: array, uniqueItems: true, maxItems: 1000, items: {type: string, format: uuid}, description: 按所需顺序提供 ID。未包含的项恢复默认排列，空数组重置整个排序。}
+    NavigationPreferences:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        favorite: {type: boolean}
+        hidden: {type: boolean}
     ChatInput:
       type: object
       additionalProperties: false
@@ -736,7 +1161,64 @@ components:
         hasMore: {type: boolean}
     LoginRequest: {type: object, required: [email, password], properties: {email: {type: string, format: email}, password: {type: string, format: password}}}
     RegisterRequest: {type: object, required: [invitationToken, email, displayName, password], properties: {invitationToken: {type: string}, email: {type: string, format: email}, displayName: {type: string}, password: {type: string, format: password, minLength: 10}}}
-    CaseInput: {type: object, required: [title], properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation, enum: [litigation, consultation, preservation, filing, other], default: consultation}, stage: {type: string, example: intake, enum: [intake, preparation, trial, execution, closed], default: intake}, courtName: {type: string}, privateNotes: {type: string}}}
+    CaseOption: {type: object, required: [value, label], properties: {value: {type: string}, label: {type: string}}}
+    CaseFields:
+      type: object
+      properties:
+        title: {type: string, minLength: 1, description: 案件名称}
+        cause: {type: string, description: 案由；可选用内置案由或自行填写, example: 民间借贷纠纷}
+        businessType: {type: string, enum: [litigation, consultation, preservation, filing, other]}
+        stage: {type: string, enum: [intake, preparation, trial, execution, closed]}
+        courtName: {type: string, description: 法院名称}
+        privateNotes: {type: string, description: 仅案件所有者可见}
+        caseNumber: {type: string, description: 律所内部案件编号}
+        courtCaseNumber: {type: string, description: 法院案号}
+        caseCategory: {type: string, description: 案件分类，空字符串表示未设置, enum: ['', civil, criminal, administrative, arbitration, non_litigation, other]}
+        proceedingType: {type: string, description: 审理程序，空字符串表示未设置, enum: ['', first_instance, second_instance, retrial, enforcement, special_procedure, arbitration, non_litigation, other]}
+        clientId: {type: string, format: uuid, nullable: true, description: 关联本人已有客户；详情仅对案件所有者返回}
+        engagementDate: {type: string, format: date, nullable: true, description: 委托日期}
+        representationSide: {type: string, description: 代理方}
+        representationAuthority: {type: string, description: 代理权限}
+        courtDivision: {type: string, description: 审判庭}
+        courtAddress: {type: string, description: 法院地址}
+        judgeName: {type: string, description: 承办法官}
+        judgePhone: {type: string, description: 法官电话}
+        clerkName: {type: string, description: 书记员}
+        clerkPhone: {type: string, description: 书记员电话}
+        intakeDate: {type: string, format: date, nullable: true, description: 收案日期}
+        filingDate: {type: string, format: date, nullable: true, description: 立案日期}
+        hearingAt: {type: string, format: date-time, nullable: true, description: 开庭时间，使用 RFC 3339}
+        limitationDate: {type: string, format: date, nullable: true, description: 诉讼时效届满日期}
+        facts: {type: string, description: 基本案情}
+        claims: {type: string, description: 诉讼请求}
+        disputeIssues: {type: string, description: 争议焦点}
+        opposingLawyerName: {type: string, description: 对方代理律师}
+        opposingLawFirm: {type: string, description: 对方律师所属律所}
+        opposingLawyerPhone: {type: string, description: 对方律师联系方式}
+    CaseInput:
+      description: 仅 title 必填；businessType 默认 consultation，stage 默认 intake。clientId 和 newClient 不能同时传入。
+      allOf:
+        - $ref: '#/components/schemas/CaseUpdate'
+        - type: object
+          required: [title]
+          properties:
+            parties: {type: array, items: {$ref: '#/components/schemas/CaseIntakeParty'}}
+    CaseDetail:
+      allOf:
+        - $ref: '#/components/schemas/CaseFields'
+        - type: object
+          properties:
+            id: {type: string, format: uuid}
+            ownerId: {type: string, format: uuid}
+            status: {type: string, enum: [active, closed, archived]}
+            createdAt: {type: string, format: date-time}
+            updatedAt: {type: string, format: date-time}
+    CaseIntakeParty:
+      allOf:
+        - $ref: '#/components/schemas/PartyInput'
+        - type: object
+          properties:
+            useCaseClient: {type: boolean, description: 关联本次选中或新建的委托客户；不可与该当事人的 clientId 同用}
     ClientInput: {type: object, required: [name], properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other], default: individual}, phone: {type: string}, email: {type: string, description: 允许空字符串；非空时须为单个邮箱地址。}, address: {type: string}, notes: {type: string}}}
     AIRunInput: {type: object, required: [message], properties: {message: {type: string}, model: {type: string, description: 从 GET /ai/models 选择。省略沿用账号默认值。}, thinking: {type: string, enum: [none, low, high, max], description: 省略时采用账号的 thinkingDefault。}, attachmentIds: {type: array, maxItems: 10, uniqueItems: true, items: {type: string, format: uuid}, description: 临时附件，要求 deepseek-flash。不能与 public_search 或 CLI Agent 同用。}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code], default: coordinator, description: trpc-agent-go 编排或 CLI Agent 模式}, externalScope: {type: string, enum: [none, public_search, approved_documents], default: none}, publicSearchConfirmed: {type: boolean, description: public_search 时必须为 true}, documentsConfirmed: {type: boolean, description: approved_documents 时必须为 true}, documentIds: {type: array, items: {type: string, format: uuid}, description: 仅用于 approved_documents，需确认并提供可访问的文档 ID。}}}
     FinancialEntryInput: {type: object, required: [entryType, amount, occurredOn], properties: {caseId: {type: string, format: uuid}, entryType: {type: string, enum: [income, expense]}, amount: {type: string}, currency: {type: string, example: CNY}, occurredOn: {type: string, format: date}, category: {type: string}, description: {type: string}}}
@@ -750,34 +1232,48 @@ components:
     MailAttachmentInput: {type: object, required: [documentVersionId], properties: {documentVersionId: {type: string, format: uuid}}}
     ConfirmationInput: {type: object, required: [confirmed], properties: {confirmed: {type: boolean, enum: [true]}}}
     ConflictCheckInput: {type: object, required: [names], properties: {caseId: {type: string, format: uuid}, names: {type: array, minItems: 1, items: {type: string}}}}
-    BillInput: {type: object, properties: {caseId: {type: string, format: uuid}, clientId: {type: string, format: uuid}, billNumber: {type: string}, currency: {type: string, example: CNY}, issuedOn: {type: string, format: date}, dueOn: {type: string, format: date}, notes: {type: string}, status: {type: string, enum: [draft, issued]}}, required: [billNumber]}
-    BillItemInput: {type: object, required: [description, quantity, unitAmount], properties: {description: {type: string}, quantity: {type: string, example: '1.00'}, unitAmount: {type: string, example: '1000.00'}}}
-    BillPaymentInput: {type: object, required: [amount, paidOn], properties: {amount: {type: string}, paidOn: {type: string, format: date}, note: {type: string}}}
     LawLinkInput: {type: object, required: [legalDocumentId], properties: {legalDocumentId: {type: string, format: uuid}, legalArticleId: {type: string, format: uuid}, reason: {type: string}}}
     WriteProposalInput: {type: object, required: [action, payload], properties: {action: {type: string, enum: [create_case, create_event, create_task]}, caseId: {type: string, format: uuid}, payload: {type: object}, sourceScope: {type: object}}}
     MemoryInput: {type: object, required: [content], properties: {content: {type: string}, scope: {type: string, enum: [private]}, expiresAt: {type: string, format: date-time}}}
     MCPConfigInput: {type: object, required: [config], properties: {config: {type: object}, enabled: {type: boolean}}}
     SkillConfigInput: {type: object, required: [content], properties: {content: {type: string}, enabled: {type: boolean}}}
-    User: {type: object, properties: {hasAvatar: {type: boolean, description: 是否已设置头像}, id: {type: string, format: uuid}, email: {type: string, format: email}, displayName: {type: string}, role: {type: string}, status: {type: string}}}
+    User: {type: object, required: [isAdmin], properties: {hasAvatar: {type: boolean, description: 是否已设置头像}, isAdmin: {type: boolean, description: 是否具备系统管理权限}, id: {type: string, format: uuid}, email: {type: string, format: email}, displayName: {type: string}, role: {type: string, enum: [lawyer]}, status: {type: string}}}
     Error: {type: object, properties: {status: {type: integer}, code: {type: string}, message: {type: string}, requestId: {type: string}}}
-    CaseUpdate: {type: object, properties: {title: {type: string}, cause: {type: string}, businessType: {type: string, example: litigation, enum: [litigation, consultation, preservation, filing, other]}, stage: {type: string, example: intake, enum: [intake, preparation, trial, execution, closed]}, courtName: {type: string}, privateNotes: {type: string}}}
+    CaseUpdate:
+      allOf:
+        - $ref: '#/components/schemas/CaseFields'
+        - type: object
+          properties:
+            newClient:
+              allOf: [{$ref: '#/components/schemas/ClientInput'}]
+              description: 在同一请求中新建并关联客户；不能与 clientId 同传。
     ClientUpdate: {type: object, properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other]}, phone: {type: string}, email: {type: string, description: 允许空字符串；非空时须为单个邮箱地址。}, address: {type: string}, notes: {type: string}}}
     PartyUpdate: {type: object, properties: {name: {type: string}, partyRole: {type: string}, clientId: {type: string, format: uuid}, necessaryData: {type: object}}}
     MatterUpdate: {type: object, properties: {matterType: {type: string, enum: [litigation, consultation, preservation, filing, other]}, title: {type: string}, status: {type: string, enum: [pending, completed, cancelled]}, dueDate: {type: string, format: date, nullable: true, description: 省略时保留原值，传 null 清空截止日期。}}}
     FinancialEntryUpdate: {type: object, properties: {entryType: {type: string, enum: [income, expense]}, amount: {type: string}, currency: {type: string, example: CNY}, occurredOn: {type: string, format: date}, category: {type: string}, description: {type: string}}}
-    BillItemUpdate: {type: object, properties: {description: {type: string}, quantity: {type: string, example: '1.00'}, unitAmount: {type: string, example: '1000.00'}}}
     CalendarEventInput: {type: object, required: [title], properties: {caseId: {type: string, format: uuid}, title: {type: string}, description: {type: string}, startsAt: {type: string, format: date-time}, endsAt: {type: string, format: date-time}, dueDate: {type: string, format: date}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
     CalendarEventUpdate: {type: object, properties: {title: {type: string}, description: {type: string}, startsAt: {type: string, format: date-time}, endsAt: {type: string, format: date-time, nullable: true, description: 省略时保留原值，传 null 清空结束时间。}, dueDate: {type: string, format: date}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
     TaskInput: {type: object, required: [title], properties: {caseId: {type: string, format: uuid}, title: {type: string}, description: {type: string}, dueAt: {type: string, format: date-time}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
     TaskUpdate: {type: object, properties: {title: {type: string}, description: {type: string}, dueAt: {type: string, format: date-time, nullable: true, description: 省略时保留原值，传 null 清空截止时间。}, visibility: {type: string, enum: [private, collaborative]}, status: {type: string, enum: [pending, completed, cancelled]}}}
-    BillUpdate: {type: object, properties: {caseId: {type: string, format: uuid}, clientId: {type: string, format: uuid}, billNumber: {type: string}, currency: {type: string, example: CNY}, issuedOn: {type: string, format: date}, dueOn: {type: string, format: date}, notes: {type: string}, status: {type: string, enum: [draft, issued, void]}}}
     AIRunAccepted: {type: object, required: [runId, jobId, status, model, thinking, agentMode, eventsUrl], properties: {runId: {type: string, format: uuid}, jobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}, status: {type: string, enum: [queued]}, model: {type: string}, thinking: {type: string, enum: [none, low, high, max]}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code]}, eventsUrl: {type: string}}}
     AIRun: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, provider: {type: string}, model: {type: string}, agentMode: {type: string}, caseId: {type: string, format: uuid, nullable: true}, createdAt: {type: string, format: date-time}, startedAt: {type: string, format: date-time, nullable: true}, completedAt: {type: string, format: date-time, nullable: true}, errorCode: {type: string, nullable: true}, errorMessage: {type: string, nullable: true}}}
     AIRunCancellation: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, errorCode: {type: string, nullable: true}}}
     DocumentCreated: {type: object, properties: {id: {type: string, format: uuid}, versionId: {type: string, format: uuid}, size: {type: integer, format: int64}, sha256: {type: string}, scanStatus: {type: string, enum: [pending]}, scanJobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}}}
     DocumentVersionCreated: {type: object, properties: {documentId: {type: string, format: uuid}, versionId: {type: string, format: uuid}, size: {type: integer, format: int64}, sha256: {type: string}, scanStatus: {type: string, enum: [pending]}, scanJobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}}}
     QueuedResource: {type: object, required: [id, jobId, status], properties: {id: {type: string, format: uuid, description: 业务资源 ID，用于相应的详情接口。}, jobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}, status: {type: string, enum: [queued]}}}
-    Job: {type: object, properties: {id: {type: string, format: uuid}, kind: {type: string}, status: {type: string}, attempts: {type: integer}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}}}
+    FLKCatalogProgress:
+      type: object
+      properties:
+        q: {type: string}
+        page: {type: integer, description: 本次任务起始页}
+        pageSize: {type: integer}
+        maxPages: {type: integer}
+        nextPage: {type: integer, description: 下一页或失败后可重试的页码}
+        pagesSynced: {type: integer}
+        synced: {type: integer, description: 已处理的目录记录数，包含对已有版本的更新}
+        total: {type: integer, description: 官网返回的条目总数，首次成功同步后才返回}
+        hasMore: {type: boolean, description: 按最近一次成功结果判断是否还有下一页}
+    Job: {type: object, properties: {id: {type: string, format: uuid}, kind: {type: string}, status: {type: string}, attempts: {type: integer}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}, progress: {$ref: '#/components/schemas/FLKCatalogProgress'}}}
     Transcription: {type: object, properties: {id: {type: string, format: uuid}, caseId: {type: string, format: uuid, nullable: true}, provider: {type: string}, status: {type: string}, transcript: {type: string, nullable: true}, externalSent: {type: boolean}, createdAt: {type: string, format: date-time}, updatedAt: {type: string, format: date-time}, errorMessage: {type: string, nullable: true}}}
     DocumentAIJob: {type: object, properties: {id: {type: string, format: uuid}, documentId: {type: string, format: uuid}, versionId: {type: string, format: uuid}, kind: {type: string}, purpose: {type: string}, provider: {type: string}, status: {type: string}, result: {}, errorMessage: {type: string, nullable: true}, createdAt: {type: string, format: date-time}, completedAt: {type: string, format: date-time, nullable: true}}}
     RestoreAccepted: {type: object, properties: {id: {type: string, format: uuid}, jobId: {type: string, format: uuid, description: '通用队列作业 ID，用于 GET /jobs/{jobID}。'}, status: {type: string, enum: [queued]}, mode: {type: string, enum: [isolated_validation]}}}
@@ -789,8 +1285,21 @@ components:
     ConflictCheck: {type: object, properties: {id: {type: string, format: uuid}, scope: {type: string}, candidates: {type: array, items: {type: object}}, disposition: {type: string}}}
     TranscriptionSaved: {type: object, properties: {id: {type: string, format: uuid}, saved: {type: boolean}}}
     UserStatus: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}}}
-    BillCreated: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, currency: {type: string}}}
   responses:
+    NavigationList:
+      description: 常用导航列表
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [items]
+            properties:
+              items: {type: array, items: {$ref: '#/components/schemas/NavigationLink'}}
+    NavigationCreated:
+      description: 常用导航已创建
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/NavigationLink'}
     Error: {description: Error, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}, example: {status: 404, code: RESOURCE_NOT_FOUND, message: resource not found, requestId: req_123}}}}
     List: {description: List, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}, nextCursor: {type: string, nullable: true}}}}}}
     User: {description: User, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}

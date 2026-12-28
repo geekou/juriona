@@ -71,7 +71,7 @@ func (a *API) createInvitation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) listUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.DB.Query(r.Context(), `SELECT id,email,display_name,role,status,created_at,updated_at FROM users ORDER BY created_at DESC LIMIT 200`)
+	rows, err := a.DB.Query(r.Context(), `SELECT id,email,display_name,role,status,is_admin,created_at,updated_at FROM users ORDER BY created_at DESC LIMIT 200`)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -81,12 +81,13 @@ func (a *API) listUsers(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id uuid.UUID
 		var email, name, role, status string
+		var isAdmin bool
 		var createdAt, updatedAt time.Time
-		if err := rows.Scan(&id, &email, &name, &role, &status, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&id, &email, &name, &role, &status, &isAdmin, &createdAt, &updatedAt); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
-		items = append(items, map[string]any{"id": id, "email": email, "displayName": name, "role": role, "status": status, "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, map[string]any{"id": id, "email": email, "displayName": name, "role": role, "status": status, "isAdmin": isAdmin, "createdAt": createdAt, "updatedAt": updatedAt})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -115,22 +116,21 @@ func (a *API) updateUserStatus(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	var role, currentStatus string
-	if err := tx.QueryRow(r.Context(), `SELECT role,status FROM users WHERE id=$1 FOR UPDATE`, targetID).Scan(&role, &currentStatus); err != nil {
+	var isAdmin bool
+	var currentStatus string
+	if err := tx.QueryRow(r.Context(), `SELECT is_admin,status FROM users WHERE id=$1 FOR UPDATE`, targetID).Scan(&isAdmin, &currentStatus); err != nil {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "user not found")
 		return
 	}
-	if input.Status == "disabled" {
-		if role == "admin" && currentStatus == "active" {
-			var activeAdmins int
-			if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM users WHERE role='admin' AND status='active'`).Scan(&activeAdmins); err != nil {
-				writeServerError(w, r, err)
-				return
-			}
-			if activeAdmins <= 1 {
-				writeError(w, r, http.StatusConflict, "LAST_ADMIN", "the last active administrator cannot be disabled")
-				return
-			}
+	if input.Status == "disabled" && isAdmin && currentStatus == "active" {
+		var activeAdmins int
+		if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM users WHERE is_admin AND status='active'`).Scan(&activeAdmins); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		if activeAdmins <= 1 {
+			writeError(w, r, http.StatusConflict, "LAST_ADMIN", "the last active administrator cannot be disabled")
+			return
 		}
 	}
 	result, err := tx.Exec(r.Context(), `UPDATE users SET status=$1,updated_at=now() WHERE id=$2`, input.Status, targetID)
@@ -164,7 +164,7 @@ func (a *API) listAuditEvents(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
 	query := `SELECT id,actor_id,action,resource_type,resource_id,result,request_id,created_at FROM audit_events WHERE actor_id=$1 ORDER BY created_at DESC LIMIT 200`
 	args := []any{user.ID}
-	if user.Role == "admin" {
+	if user.IsAdmin {
 		query = `SELECT id,actor_id,action,resource_type,resource_id,result,request_id,created_at FROM audit_events ORDER BY created_at DESC LIMIT 500`
 		args = nil
 	}
@@ -206,7 +206,41 @@ func (a *API) dashboard(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"activeCases": cases, "pendingTasks": tasks, "pendingEvents": events})
+	rows, err := a.DB.Query(r.Context(), `
+		SELECT c.id,c.title,c.hearing_at,coalesce(c.court_name,''),coalesce(c.court_case_number,''),coalesce(c.court_division,'')
+		FROM cases c
+		WHERE c.deleted_at IS NULL AND c.status='active'
+		  AND c.hearing_at >= now() AND c.hearing_at <= now() + interval '168 hours'
+		  AND (c.owner_id=$1 OR EXISTS (
+			  SELECT 1 FROM case_collaborations cc WHERE cc.case_id=c.id AND cc.user_id=$1 AND cc.revoked_at IS NULL
+		  ))
+		ORDER BY c.hearing_at,c.id`, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	hearings := make([]map[string]any, 0)
+	for rows.Next() {
+		var caseID uuid.UUID
+		var title, courtName, courtCaseNumber, courtDivision string
+		var hearingAt time.Time
+		if err := rows.Scan(&caseID, &title, &hearingAt, &courtName, &courtCaseNumber, &courtDivision); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		hearings = append(hearings, map[string]any{
+			"caseId": caseID, "title": title, "hearingAt": hearingAt.UTC(),
+			"courtName": courtName, "courtCaseNumber": courtCaseNumber, "courtDivision": courtDivision,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"activeCases": cases, "pendingTasks": tasks, "pendingEvents": events, "upcomingHearings": hearings,
+	})
 }
 
 func (a *API) search(w http.ResponseWriter, r *http.Request) {
@@ -218,7 +252,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := a.DB.Query(r.Context(), `
 		SELECT id, 'case' AS resource_type, title AS headline, coalesce(cause,'') AS summary, updated_at
-		FROM cases WHERE deleted_at IS NULL AND (owner_id=$1 OR EXISTS(SELECT 1 FROM case_collaborations WHERE case_id=cases.id AND user_id=$1 AND revoked_at IS NULL)) AND (title ILIKE '%'||$2||'%' OR cause ILIKE '%'||$2||'%')
+		FROM cases WHERE deleted_at IS NULL AND (owner_id=$1 OR EXISTS(SELECT 1 FROM case_collaborations WHERE case_id=cases.id AND user_id=$1 AND revoked_at IS NULL)) AND (title ILIKE '%'||$2||'%' OR cause ILIKE '%'||$2||'%' OR case_number ILIKE '%'||$2||'%' OR court_case_number ILIKE '%'||$2||'%')
 		UNION ALL
 		SELECT id, 'client', name, coalesce(email,''), updated_at FROM clients WHERE owner_id=$1 AND deleted_at IS NULL AND (name ILIKE '%'||$2||'%' OR email ILIKE '%'||$2||'%')
 		ORDER BY updated_at DESC LIMIT 100`, user.ID, query)

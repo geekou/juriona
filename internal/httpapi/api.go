@@ -34,6 +34,7 @@ const userContextKey contextKey = "juriona.user"
 
 type User struct {
 	HasAvatar   bool      `json:"hasAvatar"`
+	IsAdmin     bool      `json:"isAdmin"`
 	ID          uuid.UUID `json:"id"`
 	Email       string    `json:"email"`
 	DisplayName string    `json:"displayName"`
@@ -43,6 +44,7 @@ type User struct {
 
 type API struct {
 	chatTransport http.RoundTripper // Optional transport for provider tests.
+	flkTransport  http.RoundTripper // Optional transport for FLK tests.
 	DB            *pgxpool.Pool
 	Config        config.Config
 	Logger        *slog.Logger
@@ -106,9 +108,17 @@ func (a *API) Routes() http.Handler {
 			r.Get("/me/avatar", a.getAvatar)
 			r.Put("/me/avatar", a.putAvatar)
 			r.Delete("/me/avatar", a.deleteAvatar)
+			r.Get("/me/navigation", a.listNavigation)
+			r.Post("/me/navigation", a.createNavigation(false))
+			r.Put("/me/navigation/order", a.reorderNavigation(false))
+			r.Patch("/me/navigation/{linkID}", a.updateNavigation(false))
+			r.Delete("/me/navigation/{linkID}", a.deleteNavigation(false))
+			r.Patch("/me/navigation/{linkID}/preferences", a.updateNavigationPreferences)
 			r.Get("/dashboard", a.dashboard)
 			r.Get("/cases", a.listCases)
 			r.Post("/cases", a.createCase)
+			r.Get("/cases/options", a.caseOptions)
+			r.Get("/cases/statistics", a.caseStatistics)
 			r.Get("/cases/{caseID}", a.getCase)
 			r.Patch("/cases/{caseID}", a.updateCase)
 			r.Post("/cases/{caseID}/close", a.closeCase)
@@ -125,6 +135,7 @@ func (a *API) Routes() http.Handler {
 			r.Get("/clients", a.listClients)
 			r.Post("/clients", a.createClient)
 			r.Get("/clients/{clientID}", a.getClient)
+			r.Get("/clients/{clientID}/cases", a.listClientCases)
 			r.Patch("/clients/{clientID}", a.updateClient)
 			r.Get("/calendar-events", a.listEvents)
 			r.Post("/calendar-events", a.createEvent)
@@ -178,19 +189,10 @@ func (a *API) Routes() http.Handler {
 			r.Post("/financial-entries", a.createFinancialEntry)
 			r.Patch("/financial-entries/{entryID}", a.updateFinancialEntry)
 			r.Get("/finance/summary", a.financeSummary)
-			r.Get("/bills", a.listBills)
-			r.Post("/bills", a.createBill)
-			r.Get("/bills/{billID}", a.getBill)
-			r.Patch("/bills/{billID}", a.updateBill)
-			r.Get("/bills/{billID}/items", a.listBillItems)
-			r.Post("/bills/{billID}/items", a.createBillItem)
-			r.Patch("/bills/{billID}/items/{itemID}", a.updateBillItem)
-			r.Delete("/bills/{billID}/items/{itemID}", a.deleteBillItem)
-			r.Get("/bills/{billID}/payments", a.listBillPayments)
-			r.Post("/bills/{billID}/payments", a.createBillPayment)
-			r.Delete("/bills/{billID}/payments/{paymentID}", a.deleteBillPayment)
 			r.Get("/laws", a.listLegalDocuments)
 			r.Get("/laws/{lawID}", a.getLegalDocument)
+			r.Post("/laws/{lawID}/download", a.requestLegalOriginal)
+			r.Get("/laws/{lawID}/content", a.previewLegalOriginal)
 			r.Post("/cases/{caseID}/law-links", a.createCaseLawLink)
 			r.Get("/cases/{caseID}/law-links", a.listCaseLawLinks)
 			r.Get("/news", a.listNews)
@@ -229,8 +231,15 @@ func (a *API) Routes() http.Handler {
 	})
 	r.Group(func(r chi.Router) {
 		r.Use(a.authenticate)
-		r.Use(a.requireRole("admin"))
+		r.Use(a.requireAdmin)
 		r.Post("/api/v1/admin/invitations", a.createInvitation)
+	r.Post("/api/v1/admin/laws/sync", a.syncLegalCatalog)
+	r.Post("/api/v1/admin/laws/sync/batch", a.queueLegalCatalogBatch)
+		r.Get("/api/v1/admin/navigation", a.listDefaultNavigation)
+		r.Post("/api/v1/admin/navigation", a.createNavigation(true))
+		r.Put("/api/v1/admin/navigation/order", a.reorderNavigation(true))
+		r.Patch("/api/v1/admin/navigation/{linkID}", a.updateNavigation(true))
+		r.Delete("/api/v1/admin/navigation/{linkID}", a.deleteNavigation(true))
 		r.Get("/api/v1/admin/users", a.listUsers)
 		r.Patch("/api/v1/admin/users/{userID}/status", a.updateUserStatus)
 		r.Get("/api/v1/admin/audit-events", a.listAuditEvents)
@@ -316,7 +325,7 @@ func (a *API) cors(next http.Handler) http.Handler {
 		if origin != "" && (contains(a.Config.CORSOrigins, "*") || contains(a.Config.CORSOrigins, origin)) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, If-Match, X-Request-ID, Last-Event-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, If-Match, X-Request-ID, Last-Event-ID, Range")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
@@ -341,11 +350,11 @@ func (a *API) authenticate(next http.Handler) http.Handler {
 		}
 		var user User
 		err := a.DB.QueryRow(r.Context(), `
-			SELECT u.id, u.email, u.display_name, u.role, u.status, u.avatar IS NOT NULL
+			SELECT u.id, u.email, u.display_name, u.role, u.status, u.avatar IS NOT NULL, u.is_admin
 			FROM auth_sessions s JOIN users u ON u.id = s.user_id
 			WHERE s.access_token_hash = $1 AND s.revoked_at IS NULL
 			  AND s.access_expires_at > now() AND u.status = 'active'`, tokenHash(token)).Scan(
-			&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &user.HasAvatar)
+			&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &user.HasAvatar, &user.IsAdmin)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "session is invalid or expired")
 			return
@@ -359,17 +368,15 @@ func (a *API) authenticate(next http.Handler) http.Handler {
 	})
 }
 
-func (a *API) requireRole(role string) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			user, ok := currentUser(r.Context())
-			if !ok || user.Role != role {
-				writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "this role is required")
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
+func (a *API) requireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, _ := currentUser(r.Context())
+		if !user.IsAdmin {
+			writeError(w, r, http.StatusForbidden, "ACTION_FORBIDDEN", "system management permission is required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func currentUser(ctx context.Context) (User, bool) {

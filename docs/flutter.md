@@ -10,6 +10,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 - API 根路径：`http://localhost:9852/api/v1`（生产环境替换为实际域名；OpenAPI 的相对 server 也支持反向代理部署）。
 - 登录：`POST /auth/login`，返回不透明 `accessToken`、`refreshToken` 和过期时间。
+- 账号统一为 `role: "lawyer"`。登录、注册、刷新和 `/me` 响应中的 `isAdmin` 表示是否具备系统管理权限；客户端用 `isAdmin == true` 显示管理入口。旧版本客户端若仍检查 `role == "admin"`，升级后需要改用这一字段。
 - access token 建议保存到 `flutter_secure_storage`；refresh token 只保存到系统安全存储。
 - access token 失效时只允许一个请求执行 `POST /auth/refresh`，其余请求等待轮换结果。刷新失败时清除本地会话并回到登录页。
 - 退出：`POST /auth/logout`。账号停用、refresh token 重放或管理员撤销会话后，服务端返回 `401`。
@@ -76,10 +77,12 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 认证与账号 | `POST /auth/login`、`POST /auth/refresh`、`POST /auth/register`、`POST /auth/logout`、`GET/PATCH /me` |
 | 个人设置 | `PUT /me/email`、`PUT /me/password`、`GET/PUT/DELETE /me/avatar` |
 | 工作台 | `GET /dashboard`、`GET /search` |
-| 案件 | `GET/POST /cases`、`GET/PATCH /cases/{caseID}`、`POST /cases/{caseID}/close`、`GET /cases/{caseID}/print` |
+| 常用导航 | `GET/POST /me/navigation`、`PATCH/DELETE /me/navigation/{linkID}`、`PATCH /me/navigation/{linkID}/preferences`、`PUT /me/navigation/order` |
+| 案件 | `GET/POST /cases`、`GET /cases/options`、`GET/PATCH /cases/{caseID}`、`POST /cases/{caseID}/close`、`GET /cases/{caseID}/print` |
+| 案件数量统计 | `GET /cases/statistics`、`GET /cases/statistics?year=2026` |
 | 事项与当事人 | `GET/POST /cases/{caseID}/matters`、`PATCH /cases/{caseID}/matters/{matterID}`、`GET/POST /cases/{caseID}/parties`、`PATCH /cases/{caseID}/parties/{partyID}` |
 | 协作 | `GET/POST /cases/{caseID}/collaborators`、`DELETE /cases/{caseID}/collaborators/{userID}` |
-| 客户 | `GET/POST /clients`、`GET/PATCH /clients/{clientID}` |
+| 客户 | `GET/POST /clients`、`GET/PATCH /clients/{clientID}`、`GET /clients/{clientID}/cases` |
 | 日程与待办 | `GET/POST /calendar-events`、`PATCH /calendar-events/{eventID}`、`GET/POST /tasks`、`PATCH /tasks/{taskID}` |
 | 文档 | `GET/POST /cases/{caseID}/documents`、`GET/PATCH /documents/{documentID}`、`POST /documents/{documentID}/versions`、`GET /documents/{documentID}/content` |
 | 案件材料文件夹 | `GET/POST /cases/{caseID}/document-folders`；上传时在 multipart 表单传可选的 `folderId`，材料列表返回该字段 |
@@ -90,10 +93,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 邮件草稿 | `GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent` |
 | 冲突检查 | `POST /conflict-checks` |
 | 财务 | `GET/POST /financial-entries`、`PATCH /financial-entries/{entryID}`、`GET /finance/summary` |
-| 账单 | `GET/POST /bills`、`GET/PATCH /bills/{billID}` |
-| 账单条目 | `GET/POST /bills/{billID}/items`、`PATCH/DELETE /bills/{billID}/items/{itemID}` |
-| 账单付款 | `GET/POST /bills/{billID}/payments`、`DELETE /bills/{billID}/payments/{paymentID}` |
-| 法规 | `GET /laws`、`GET /laws/{lawID}`、`GET/POST /cases/{caseID}/law-links` |
+| 法规 | `GET /laws`、`GET /laws/{lawID}`、`POST /laws/{lawID}/download`、`GET /laws/{lawID}/content`、`GET/POST /cases/{caseID}/law-links`；管理员：`POST /admin/laws/sync`、`POST /admin/laws/sync/batch` |
 | 资讯与模板 | `GET /news`、`GET /templates`、`GET /templates/{templateID}` |
 | 计算器 | `POST /calculators/{kind}/calculate` |
 | 作业与导出 | `GET/POST /exports`、`GET /exports/{exportID}`、`GET /exports/{exportID}/content`、`GET /jobs/{jobID}` |
@@ -112,6 +112,99 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 - 计算器 `kind` 为 `litigation_fee`、`preservation_fee` 时提交 `amount`；`delay_interest` 提交 `principal`、`startDate`、`endDate`。
 
 请求字段与常见响应见 `GET /openapi.yaml`；可直接导入 Swagger UI、Postman 或 OpenAPI Generator。
+
+## 新建案件
+
+`POST /cases` 仍只要求 `title`。`GET /cases/options` 返回 `categories`（案件分类）、`proceedingTypes`（审理程序）、`partyRoles`（建议角色）和 `causes`（内置常见案由）。分类、程序和角色选项返回 `{value, label}`；选择后提交 `value`。案由直接提交选中或手写的文本，角色也可手写。
+
+| 表单区块 | 字段 |
+| --- | --- |
+| 基本信息 | `title`、`cause`、`businessType`、`stage`、`caseNumber`（内部编号）、`courtCaseNumber`（法院案号）、`caseCategory`、`proceedingType`、`privateNotes` |
+| 委托信息 | `clientId` 或 `newClient`（二选一）、`engagementDate`、`representationSide`（代理方）、`representationAuthority`（代理权限） |
+| 法院信息 | `courtName`、`courtDivision`、`courtAddress`、`judgeName`、`judgePhone`、`clerkName`、`clerkPhone` |
+| 时间信息 | `intakeDate`（收案）、`filingDate`（立案）、`hearingAt`（开庭）、`limitationDate`（诉讼时效届满） |
+| 案情与对方信息 | `facts`（基本案情）、`claims`（诉讼请求）、`disputeIssues`（争议焦点）、`opposingLawyerName`、`opposingLawFirm`、`opposingLawyerPhone` |
+| 当事人 | `parties` 数组，每项需 `name` 和 `partyRole`，可补充 `necessaryData` |
+
+选择已有客户时用 `GET /clients?q=姓名或电话` 搜索本人客户，将 ID 传入 `clientId`。直接新建时传 `newClient`，其字段与 `POST /clients` 一致。若某个当事人就是本次委托客户，在该项传 `useCaseClient: true`；若要关联另一位已有客户，在该项传其 `clientId`。
+
+```json
+{
+  "title": "张三诉李四民间借贷纠纷案",
+  "cause": "民间借贷纠纷",
+  "caseNumber": "J-2026-001",
+  "caseCategory": "civil",
+  "proceedingType": "first_instance",
+  "newClient": {"name": "张三", "clientType": "individual"},
+  "representationSide": "原告",
+  "parties": [
+    {"name": "张三", "partyRole": "plaintiff", "useCaseClient": true},
+    {"name": "李四", "partyRole": "defendant"}
+  ]
+}
+```
+
+创建成功返回 `id`；有关联客户和当事人时还返回 `clientId` 和 `partyIds`。案件、内联新建的客户及当事人全部保存成功才提交。详情和编辑走 `GET/PATCH /cases/{caseID}`；当事人查询和后续编辑走独立接口。案件详情中的 `clientId` 和 `privateNotes` 仅对所有者返回。案件列表及全局搜索都可按内部编号或法院案号匹配。
+
+日期用 `YYYY-MM-DD`，`hearingAt` 用 RFC 3339，详情以 UTC 返回。案件的开庭时间直接用于首页近期开庭列表。编辑时省略字段保留原值，可传 `null` 清除日期、开庭时间或委托客户关联。
+
+## 案件数量统计
+
+首页或统计页调用 `GET /cases/statistics`。按北京时间的案件创建时间统计当前账号拥有或正在协作的案件，包含已结案、已归档的案件，排除已删除的案件。统计日期取系统创建时间 `createdAt`。
+
+- `yearly`：按年份升序返回有案件的年份及数量，如 `[{"year":2025,"count":3},{"year":2026,"count":12}]`。
+- `year` 和 `monthly`：默认是当前年份，也可传 `?year=2026` 切换。`monthly` 总是按 1 至 12 月返回 `{month, count}`，没有案件的月份为 `0`。
+- `timezone` 固定为 `Asia/Shanghai`。没有任何可见案件时，`yearly` 为 `[]`，所选年份的所有月份为 `0`。
+
+## 首页近期开庭
+
+`GET /dashboard` 的 `upcomingHearings` 返回从当前时刻起到未来 7 天（168 小时）内，当前账号拥有或正在协作的进行中案件的开庭安排。按开庭时间从近到远排序，无安排时返回 `[]`。
+
+每项包含 `caseId`、`title`、`hearingAt`、`courtName`、`courtCaseNumber` 和 `courtDivision`。前端按返回顺序渲染，将 UTC 时间转为本地显示时间，点击条目用 `caseId` 打开案件详情。修改或清除案件里的 `hearingAt` 后，重新请求工作台即可更新列表，无需额外创建日程记录。
+
+## 客户关联案件
+
+客户详情页使用 `GET /clients/{clientID}/cases` 加载「关联案件」。响应包含 `items` 和 `total`，按案件更新时间倒序，包含已结案案件。每项返回案件 ID（`id`）、名称、案由、状态、阶段、业务类型、内部编号、法院案号、法院名称和更新时间。点击条目可用 `id` 进入案件详情。
+
+- `isEngagementClient: true` 表示该客户是本案的委托客户；`partyRoles` 列出该客户在本案关联的当事人角色，比如 `plaintiff`（原告）。同一案件只返回一次，即使两种关联都存在。
+- 只匹配已保存的客户 ID，不按姓名推断。客户没有关联案件时返回 `{"items":[],"total":0}`。只能查询本人的客户档案，结果限于有权访问的案件。
+
+## 常用导航
+
+首页调用 `GET /me/navigation`。按返回顺序显示 `items`。每项包含 `id`、`title`、`kind`、`target`、`isDefault`、`favorite` 和 `hidden`。`isDefault: true` 是管理员发布的全员默认项。`kind: web` 使用完整的 HTTP(S) 地址；`kind: app` 使用站内路由，例如 `/cases`，由客户端匹配自己支持的页面。
+
+| 操作 | 请求 |
+| --- | --- |
+| 添加个人导航 | `POST /me/navigation`，例如 `{"title":"我的法律工具","kind":"web","target":"https://example.org/"}` |
+| 编辑个人导航 | `PATCH /me/navigation/{linkID}`，只提交变化的标题、类型或链接 |
+| 删除或移除 | `DELETE /me/navigation/{linkID}`；个人项会删除，全员默认项只对当前账号隐藏 |
+| 收藏或取消收藏 | `PATCH /me/navigation/{linkID}/preferences`，传 `{"favorite":true}` 或 `{"favorite":false}` |
+| 管理隐藏项 | `GET /me/navigation?includeHidden=true`；恢复时向 `preferences` 传 `{"hidden":false}` |
+| 查看收藏 | `GET /me/navigation?favoritesOnly=true`；仍遵循账号的排序与可见性 |
+| 保存拖拽顺序 | `PUT /me/navigation/order`，以所需顺序提交 `{"ids":["导航 UUID","导航 UUID"]}`。未列出的项恢复默认顺序，传空数组重置个人排序 |
+
+管理员用 `GET/POST /admin/navigation`、`PATCH/DELETE /admin/navigation/{linkID}` 和 `PUT /admin/navigation/order` 管理默认导航。公共项的内容改动对所有账号生效，同时保留个人收藏、隐藏和排序；管理员删除公共项后，它会从所有账号列表移除。管理员接口不返回个人导航。
+
+所有设置保存在账号下，同一账号在其他设备重新读取即可同步。建议首页进入或恢复时重新请求；同账号在多设备保存了不同的排序时，以最后一次成功保存为准。更新、删除和排序成功返回 `204`，客户端可随后刷新列表。
+
+## 法规目录与原版预览
+
+测试时在 API 和 Worker 上开启 `JURIONA_FLK_ENABLED=true`，并应用包括 `00023_flk_catalog_batch.sql` 在内的最新迁移。有管理权限的账号调用 `POST /admin/laws/sync/batch`（例如 `{"pageSize":100}`）一次提交目录同步。Worker 每页完成后至少间隔 3 秒再请求下一页，只导入目录元数据。可用 `q` 限定搜索词、`maxPages` 限定本次页数；省略时同步该查询的所有页，最多到第 10000 页。`POST /admin/laws/sync` 仍可手动导入单页。
+
+批量接口返回 `jobId`，轮询 `GET /jobs/{jobID}` 查看 `status` 和 `progress`。`pagesSynced` 是已处理页数，`synced` 是已处理条目数，`nextPage` 是下一页。`queued` 也可能表示正在等待下一页的限速间隔。
+
+| 场景 | 客户端处理 |
+| --- | --- |
+| 同步中再次点击 | 收到 `409 FLK_SYNC_IN_PROGRESS` 时，继续轮询返回的 `jobId`；若任务恰好结束而未返回 ID，可重新提交。 |
+| 同步失败 | 已写入的页保留。确认可恢复后，将旧任务的 `progress.nextPage` 作为新请求的 `page`，并沿用 `q` 和 `pageSize`。例如 `{"page":7,"pageSize":100}`。直接发起默认同步会从第 1 页重新开始。 |
+| 官网目录更新 | 从第 1 页重新同步可补齐前面页面新增的条目。同一官网版本更新本地目录，不重复入库；新版本另存，已下载的原件和旧版本保留。官网未返回的记录不会被自动删除。 |
+
+同步由管理员手动发起；服务不定时刷新目录。官网目录的页码可能在两次同步之间变化，续跑用于节省已经处理的页，无法替代从第 1 页完整刷新。
+
+1. 列表通过 `GET /laws?q=民法典&limit=20&offset=0` 搜索本地目录。`hasMore` 为 `true` 时继续分页。`sourceVersionId` 区分官网版本；以 `publishedOn`、`effectiveOn` 和 `validityStatus` 显示版本信息。
+2. 用户点开后先请求 `GET /laws/{lawID}`。`original.status` 已是 `ready` 就直接预览；否则可发送 `POST /laws/{lawID}/download`（无请求体）。服务端已有文件时返回 `200`，排队或下载中返回 `202`，同一版本共享下载任务。官网有 PDF 时优先下载 PDF，只有 DOCX 时直接保存 DOCX 原文件。
+3. `202` 后轮询法规详情。`original.status` 变为 `ready` 时，带 Bearer token 请求 `original.previewUrl`（已含 `/api/v1`），按 `original.format`（`pdf` 或 `docx`）选择客户端阅读器。接口同时返回对应的 `Content-Type` 和文件扩展名。无法加请求头的阅读器可先由客户端请求文件字节，再以相应扩展名保存到临时目录并打开。预览接口支持 HTTP Range；`original.downloadedAt` 可用来显示下载时间。
+4. `failed` 时显示重试或打开官网；官网没有 PDF 或 DOCX、接口不可用或未开启时，可以直接打开 `sourceUrl`。已入库的 `articles` 照常返回，下载不会自动拆分或核验条文。同一法规的不同官网版本独立保存，案件引用仍用对应的本地版本 ID。
 
 ## 文件上传与下载
 
@@ -161,29 +254,13 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 - 邮件草稿：`GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent`。真正发信必须传 `confirmed: true`。草稿状态可能为 `draft`、`sending`、`sent` 或 `sent_unknown`；`sent_unknown` 不应自动重发。
 - 导出：`POST /exports` 返回 `202`，用返回的 `id` 调用 `GET /exports/{exportID}` 轮询并从 `/exports/{exportID}/content` 下载；下载响应不缓存。
 - 管理员备份恢复：`POST /api/v1/admin/backups` 和 `POST /api/v1/admin/restores` 返回异步任务。查询 `GET /admin/backups/{backupID}` 时通过 `artifactsReady` 判断产物是否就绪，服务端不返回内部文件路径。恢复详情的 `mode` 为 `isolated_validation`；审批在状态不匹配时返回 `409`，待审批且确认后返回 `501 PRODUCTION_RESTORE_DISABLED`。备份产物使用 AES-256-GCM 分块加密；恢复仅做隔离可读性、归档路径和校验验证，不切换当前数据库。
-- 管理员备份和恢复接口在客户端只显示给 `role=admin` 的账号；普通律师不要尝试调用这些路径。
+- 管理员备份和恢复接口在客户端只显示给 `isAdmin: true` 的账号。
 
-### 财务与账单
+### 财务流水
 
-- `GET /finance/summary` 可传 `from`、`to`（YYYY-MM-DD），默认从 UTC 当前日期往前一个月到今天，起始日期晚于结束日期返回 `400 INVALID_DATE_RANGE`。
-- 财务流水：`GET/POST /financial-entries`、`PATCH /financial-entries/{entryID}`；金额和账单数量使用字符串，不要使用 Dart `double`。
-- 账单：`GET/POST /bills`、`GET/PATCH /bills/{billID}`。创建时必须提供非空 `billNumber`。
-- 条目：`GET/POST /bills/{billID}/items`、`PATCH/DELETE /bills/{billID}/items/{itemID}`；服务端按数量和单价重算条目金额。
-- 付款：`GET/POST /bills/{billID}/payments`、`DELETE /bills/{billID}/payments/{paymentID}`；付款超过未收余额会返回 `PAYMENT_EXCEEDS_BALANCE`。
-
-账单详情响应节选（条目、付款分别通过上述列表接口查询）：
-
-```json
-{
-  "id": "bill-uuid",
-  "billNumber": "B-2026-001",
-  "status": "issued",
-  "currency": "CNY",
-  "totalAmount": "2000.00",
-  "paidAmount": "1000.00",
-  "outstandingAmount": "1000.00"
-}
-```
+- `POST /financial-entries` 登记收入或支出，`PATCH /financial-entries/{entryID}` 更正已有记录。发生日期使用 `occurredOn`（`YYYY-MM-DD`），金额使用字符串。
+- `GET /financial-entries?from=2026-12-01&to=2026-12-31` 可按发生日期筛选流水；开始和结束日期都计入，可只传一端。列表按日期倒序，最多 500 条。可加 `currency=CNY` 只看指定币种。
+- `GET /finance/summary?from=2026-12-01&to=2026-12-31` 返回区间内的收入 `income`、支出 `expense` 和净收支 `balance`（收入减支出）。两端日期都计入；省略时默认从 UTC 当前日期往前一个月到今天。默认统计人民币，可传 `currency` 统计其他币种。起始日期晚于结束日期返回 `400 INVALID_DATE_RANGE`。
 
 ### 密钥管理
 

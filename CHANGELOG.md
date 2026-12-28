@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Expand case intake with case numbers, hearing dates, parties and client links. Add upcoming hearings, yearly and monthly case counts, and a client's linked-case list.
+- Add shared and personal navigation with account-level favorites, ordering and visibility. Bootstrap the first lawyer with management permission; use `isAdmin` in clients instead of `role=admin`.
+- Keep finance focused on income and expense entries with date filtering and summaries. Remove bill, line-item and payment routes; retain existing database records.
+- Add opt-in FLK catalog imports, rate-limited batch jobs with a resumable page number, and on-demand PDF or DOCX originals. See [Flutter integration](docs/flutter.md#法规目录与原版预览) and [OpenAPI](docs/openapi.yaml). Apply migrations `00019` through `00023` when upgrading from `00018`.
+
 - Limit combined draft attachments (20 MiB) and complete encoded messages (28 MiB) separately. Report HTTP 413 with distinct codes for attachment, message and SMTP provider limits. Serialize concurrent additions and preserve drafts on a size rejection.
 
 - Check post-login IMAP capabilities and identify Juriona on supported NetEase servers before opening the inbox read-only for message lists and details.

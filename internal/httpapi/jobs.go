@@ -145,11 +145,26 @@ func (a *API) runJob(ctx context.Context, jobID, leaseToken uuid.UUID, kind stri
 		err = errors.New("document OCR is no longer available")
 	case "ai_run":
 		err = a.runAIRunJob(workCtx, payload)
+	case "legal_original":
+		err = a.runLegalOriginalJob(workCtx, jobID, leaseToken, payload)
+	case "legal_catalog":
+		err = a.runLegalCatalogPage(workCtx, jobID, leaseToken, payload)
 	default:
 		err = fmt.Errorf("unknown job kind %q", kind)
 	}
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer finalCancel()
+	if kind == "legal_catalog" {
+		if err != nil {
+			// Stop on upstream errors instead of retrying a blocked request.
+			// Successful pages already persist their next page and queue time.
+			if _, updateErr := a.DB.Exec(finalCtx, `UPDATE jobs SET status='failed',completed_at=now(),error_message=$1,
+				lease_token=NULL,locked_at=NULL WHERE id=$2 AND lease_token=$3 AND status='running'`, err.Error(), jobID, leaseToken); updateErr != nil {
+				a.Logger.Error("finalize catalog sync", "job_id", jobID, "error", updateErr)
+			}
+		}
+		return
+	}
 	// External jobs are completed transactionally by the resource status
 	// transition (migration 13). Never infer successful delivery from nil.
 	if kind == "ai_run" || kind == "document_ocr" || kind == "transcription" {
@@ -269,7 +284,7 @@ func (a *API) runAIRunJob(ctx context.Context, payload []byte) error {
 		return nil
 	}
 	var user User
-	if err := a.DB.QueryRow(ctx, `SELECT id,email,display_name,role,status FROM users WHERE id=$1`, userID).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status); err != nil {
+	if err := a.DB.QueryRow(ctx, `SELECT id,email,display_name,role,status,is_admin FROM users WHERE id=$1`, userID).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &user.IsAdmin); err != nil {
 		return err
 	}
 	var snapshot struct {
@@ -396,12 +411,19 @@ func (a *API) getJob(w http.ResponseWriter, r *http.Request) {
 	var kind, status, errorMessage string
 	var attempts int
 	var created, completed *time.Time
-	err = a.DB.QueryRow(r.Context(), `SELECT kind,status,attempts,coalesce(error_message,''),created_at,completed_at FROM jobs WHERE id=$1 AND (owner_id=$2 OR $2 IN (SELECT id FROM users WHERE role='admin'))`, id, user.ID).Scan(&kind, &status, &attempts, &errorMessage, &created, &completed)
+	var progress []byte
+	err = a.DB.QueryRow(r.Context(), `SELECT kind,status,attempts,coalesce(error_message,''),created_at,completed_at,
+		CASE WHEN kind='legal_catalog' THEN payload END FROM jobs WHERE id=$1 AND (owner_id=$2 OR $3)`,
+		id, user.ID, user.IsAdmin).Scan(&kind, &status, &attempts, &errorMessage, &created, &completed, &progress)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "job not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "kind": kind, "status": status, "attempts": attempts, "errorMessage": errorMessage, "createdAt": created, "completedAt": completed})
+	result := map[string]any{"id": id, "kind": kind, "status": status, "attempts": attempts, "errorMessage": errorMessage, "createdAt": created, "completedAt": completed}
+	if len(progress) > 0 {
+		result["progress"] = json.RawMessage(progress)
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (a *API) createExport(w http.ResponseWriter, r *http.Request) {

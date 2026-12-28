@@ -10,11 +10,12 @@
 
 | 功能 | 可以做什么 |
 | --- | --- |
-| 账号与协作 | 管理员邀请注册；用户可修改昵称、头像、登录邮箱和密码。案件所有者按案授权，私人备注、独立客户档案和财务信息保持私有。 |
+| 账号与协作 | 首次部署自动创建有管理权限的律师；该律师可邀请其他律师注册。用户可修改昵称、头像、登录邮箱和密码。案件所有者按案授权，私人备注、独立客户档案和财务信息保持私有。 |
 | 案件与日程 | 管理案件阶段、办理事项、当事人和客户，进行利益冲突检查，跟踪开庭日程和待办期限。 |
+| 常用导航 | 管理员发布默认导航；用户可添加个人导航、收藏、隐藏或排序，设置随账号同步。 |
 | 文档与邮件 | 管理文件版本、共享和下载权限，查看收件箱，编写草稿并附加案件文档。 |
 | AI 辅助 | 普通聊天支持多轮追问和流式回复，只使用当前对话文本。Agent 可在授权范围内处理案件任务，支持文档识别、录音转写和人工确认写入。 |
-| 财务与法律工具 | 记录收支、账单和付款，查阅法规、资讯与模板，计算诉讼费、保全费和迟延履行利息。 |
+| 财务与法律工具 | 登记收支流水并按日期汇总，查阅法规、资讯与模板，计算诉讼费、保全费和迟延履行利息。 |
 | 数据管理 | 导出业务数据，查看审计记录，创建加密备份并在隔离环境中验证恢复。 |
 
 ## 当前版本部署
@@ -23,27 +24,22 @@
 
 ### Docker Compose（推荐）
 
-安装 Docker 和 Compose v2。首次部署时准备配置并启动服务：
+安装 Docker 和 Compose v2。首次部署可在 `.env` 中设置 `JURIONA_INITIAL_LAWYER_EMAIL` 为自己的邮箱，默认是 `lawyer@juriona.local`。准备配置并启动服务：
 
 ```bash
 cp -n .env.example .env
+# 如需使用自己的邮箱，先编辑 .env 中的 JURIONA_INITIAL_LAWYER_EMAIL。
 docker compose up -d --build
 docker compose ps -a
 ```
 
-默认开发配置会在 `juriona-secrets` 卷中生成并保存数据库密码和本地加密密钥。`secrets-init` 和 `migrate` 显示 `Exited (0)` 表示执行成功。数据库迁移完成后，`api` 和 `worker` 会启动。
-
-首次部署时，将示例邮箱换成管理员的实际邮箱，在 Bash 中创建管理员：
+`secrets-init` 和 `migrate` 显示 `Exited (0)` 表示执行成功。API 在数据库还没有具备管理权限的律师时自动创建第一个账号。初始随机密码保存在 `juriona-secrets` 卷中，可在部署机器上读取：
 
 ```bash
-read -rsp '管理员密码（至少 10 个字符）：' ADMIN_PASSWORD
-echo
-docker compose run --rm --no-deps --entrypoint /usr/local/bin/juriona-admin api \
-  -email admin@example.com -password "$ADMIN_PASSWORD"
-unset ADMIN_PASSWORD
+docker compose exec api cat /run/juriona/secrets/initial-lawyer-password
 ```
 
-升级时，在更新项目代码后重新执行 `docker compose up -d --build`。Compose 会自动补齐迁移，无需重复创建管理员。
+使用设置的邮箱和初始密码登录后，可以在个人设置更换密码。密码文件仅用于初始化，不会随账号改密而变化。升级时重新执行 `docker compose up -d --build`；原管理员会转为有管理权限的律师，继续使用原邮箱和密码。
 
 ### 本机部署
 
@@ -57,16 +53,9 @@ go run ./cmd/juriona-migrate -command up
 go run ./cmd/juriona-migrate -command status
 ```
 
-确认 `00015_user_avatar.sql` 已显示应用时间。首次部署时创建管理员，已有账号可跳过：
+确认最新迁移 `00023_flk_catalog_batch.sql` 已显示应用时间。在当前终端运行 `go run ./cmd/juriona-api`，API 会在首次启动时创建具备管理权限的律师，并将随机初始密码写入 `./data/initial-lawyer.secret`。可用 `JURIONA_INITIAL_LAWYER_EMAIL` 和 `JURIONA_INITIAL_LAWYER_PASSWORD_FILE` 指定邮箱和密码文件路径；若该路径已有密码文件，则使用其中的密码。已有具备管理权限的账号时，API 不会创建账号或重写密码。
 
-```bash
-read -rsp '管理员密码（至少 10 个字符）：' ADMIN_PASSWORD
-echo
-go run ./cmd/juriona-admin -email admin@example.com -password "$ADMIN_PASSWORD"
-unset ADMIN_PASSWORD
-```
-
-在当前终端运行 `go run ./cmd/juriona-api`。另开终端，进入项目根目录，按上面的步骤加载同一份 `.env`，运行 `go run ./cmd/juriona-worker`。
+另开终端，进入项目根目录，按上面的步骤加载同一份 `.env`，运行 `go run ./cmd/juriona-worker`。
 
 ### 验证与生产配置
 
@@ -78,7 +67,7 @@ unset ADMIN_PASSWORD
 
 **如何注册律师账号？**
 
-首次管理员通过部署命令创建。管理员登录后为律师的邮箱生成邀请码，律师使用相同邮箱和邀请码注册。
+首次部署自动创建一个有管理权限的律师。该律师登录后可为其他律师的邮箱生成邀请码；受邀律师使用相同邮箱和邀请码注册，默认没有管理权限。
 
 **升级后无法登录，或提示缺少 `users.avatar`，怎么办？**
 

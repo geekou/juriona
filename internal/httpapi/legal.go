@@ -1,26 +1,45 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 func (a *API) listLegalDocuments(w http.ResponseWriter, r *http.Request) {
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	rows, err := a.DB.Query(r.Context(), `
-		SELECT id,title,document_type,coalesce(issuing_authority,''),coalesce(document_number,''),coalesce(source_url,''),published_on,effective_on,expired_on,validity_status,verification_status
-		FROM legal_documents
-		WHERE ($1 = '' OR title ILIKE '%' || $1 || '%' OR document_number ILIKE '%' || $1 || '%')
-		ORDER BY coalesce(effective_on,published_on) DESC NULLS LAST, title LIMIT 200`, query)
-	if err != nil {
-		if strings.Contains(err.Error(), "case_legal_links_case_id_legal_document_id_legal_article_id_key") {
-			writeError(w, r, http.StatusConflict, "LEGAL_LINK_EXISTS", "legal link already exists")
+	params := r.URL.Query()
+	query := strings.TrimSpace(params.Get("q"))
+	limit, offset := 200, 0
+	if raw := params.Get("limit"); raw != "" {
+		var err error
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > 200 {
+			writeError(w, r, http.StatusBadRequest, "INVALID_PAGINATION", "limit must be between 1 and 200")
 			return
 		}
+	}
+	if raw := params.Get("offset"); raw != "" {
+		var err error
+		offset, err = strconv.Atoi(raw)
+		if err != nil || offset < 0 || offset > 1000000 {
+			writeError(w, r, http.StatusBadRequest, "INVALID_PAGINATION", "offset must be between 0 and 1000000")
+			return
+		}
+	}
+	rows, err := a.DB.Query(r.Context(), `
+		SELECT d.id,title,document_type,coalesce(issuing_authority,''),coalesce(document_number,''),coalesce(source_url,''),
+		       published_on,effective_on,expired_on,validity_status,verification_status,flk_version_id,catalog_synced_at,
+		       o.document_id IS NOT NULL
+		FROM legal_documents d LEFT JOIN legal_originals o ON o.document_id=d.id
+		WHERE ($1 = '' OR title ILIKE '%' || $1 || '%' OR document_number ILIKE '%' || $1 || '%')
+		ORDER BY coalesce(effective_on,published_on) DESC NULLS LAST, title,d.id LIMIT $2 OFFSET $3`, query, limit+1, offset)
+	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
@@ -30,13 +49,24 @@ func (a *API) listLegalDocuments(w http.ResponseWriter, r *http.Request) {
 		var id uuid.UUID
 		var title, documentType, authority, number, sourceURL, validity, verification string
 		var published, effective, expired *time.Time
-		if err := rows.Scan(&id, &title, &documentType, &authority, &number, &sourceURL, &published, &effective, &expired, &validity, &verification); err != nil {
+		var catalogSyncedAt *time.Time
+		var versionID *string
+		var originalReady bool
+		if err := rows.Scan(&id, &title, &documentType, &authority, &number, &sourceURL, &published, &effective, &expired, &validity, &verification, &versionID, &catalogSyncedAt, &originalReady); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
-		items = append(items, map[string]any{"id": id, "title": title, "documentType": documentType, "issuingAuthority": authority, "documentNumber": number, "sourceUrl": sourceURL, "publishedOn": published, "effectiveOn": effective, "expiredOn": expired, "validityStatus": validity, "verificationStatus": verification})
+		items = append(items, map[string]any{"id": id, "title": title, "documentType": documentType, "issuingAuthority": authority, "documentNumber": number, "sourceUrl": sourceURL, "publishedOn": published, "effectiveOn": effective, "expiredOn": expired, "validityStatus": validity, "verificationStatus": verification, "sourceVersionId": versionID, "catalogSyncedAt": catalogSyncedAt, "originalReady": originalReady})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "hasMore": hasMore})
 }
 
 func (a *API) getLegalDocument(w http.ResponseWriter, r *http.Request) {
@@ -47,9 +77,20 @@ func (a *API) getLegalDocument(w http.ResponseWriter, r *http.Request) {
 	}
 	var title, documentType, authority, number, sourceURL, validity, verification, summary string
 	var published, effective, expired *time.Time
-	err = a.DB.QueryRow(r.Context(), `SELECT title,document_type,coalesce(issuing_authority,''),coalesce(document_number,''),coalesce(source_url,''),published_on,effective_on,expired_on,validity_status,verification_status,coalesce(summary,'') FROM legal_documents WHERE id=$1`, lawID).Scan(&title, &documentType, &authority, &number, &sourceURL, &published, &effective, &expired, &validity, &verification, &summary)
-	if err != nil {
+	var catalogSyncedAt *time.Time
+	var versionID *string
+	err = a.DB.QueryRow(r.Context(), `SELECT title,document_type,coalesce(issuing_authority,''),coalesce(document_number,''),coalesce(source_url,''),published_on,effective_on,expired_on,validity_status,verification_status,coalesce(summary,''),flk_version_id,catalog_synced_at FROM legal_documents WHERE id=$1`, lawID).Scan(&title, &documentType, &authority, &number, &sourceURL, &published, &effective, &expired, &validity, &verification, &summary, &versionID, &catalogSyncedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "legal document not found")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	original, err := a.legalOriginalStatus(r.Context(), lawID)
+	if err != nil {
+		writeServerError(w, r, err)
 		return
 	}
 	rows, err := a.DB.Query(r.Context(), `SELECT id,article_number,coalesce(heading,''),content FROM legal_articles WHERE document_id=$1 ORDER BY article_number`, lawID)
@@ -68,7 +109,12 @@ func (a *API) getLegalDocument(w http.ResponseWriter, r *http.Request) {
 		}
 		articles = append(articles, map[string]any{"id": id, "articleNumber": number, "heading": heading, "content": content})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": lawID, "title": title, "documentType": documentType, "issuingAuthority": authority, "documentNumber": number, "sourceUrl": sourceURL, "publishedOn": published, "effectiveOn": effective, "expiredOn": expired, "validityStatus": validity, "verificationStatus": verification, "summary": summary, "articles": articles})
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"id": lawID, "title": title, "documentType": documentType, "issuingAuthority": authority, "documentNumber": number, "sourceUrl": sourceURL, "publishedOn": published, "effectiveOn": effective, "expiredOn": expired, "validityStatus": validity, "verificationStatus": verification, "summary": summary, "articles": articles, "sourceVersionId": versionID, "catalogSyncedAt": catalogSyncedAt, "original": original})
 }
 
 func (a *API) createCaseLawLink(w http.ResponseWriter, r *http.Request) {

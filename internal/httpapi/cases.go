@@ -13,15 +13,18 @@ import (
 )
 
 type caseInput struct {
-	Title        string `json:"title"`
-	Cause        string `json:"cause"`
-	BusinessType string `json:"businessType"`
-	Stage        string `json:"stage"`
-	CourtName    string `json:"courtName"`
-	PrivateNotes string `json:"privateNotes"`
+	caseIntakeFields
+	Title        string             `json:"title"`
+	Cause        string             `json:"cause"`
+	BusinessType string             `json:"businessType"`
+	Stage        string             `json:"stage"`
+	CourtName    string             `json:"courtName"`
+	PrivateNotes string             `json:"privateNotes"`
+	Parties      []intakePartyInput `json:"parties"`
 }
 
 type caseUpdateInput struct {
+	caseIntakeFields
 	Title        *string `json:"title"`
 	Cause        *string `json:"cause"`
 	BusinessType *string `json:"businessType"`
@@ -36,13 +39,15 @@ func (a *API) listCases(w http.ResponseWriter, r *http.Request) {
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	rows, err := a.DB.Query(r.Context(), `
 		SELECT c.id, c.owner_id, c.title, coalesce(c.cause,''), c.business_type, c.stage,
+		       coalesce(c.case_number,''), coalesce(c.court_case_number,''), coalesce(c.case_category,''), coalesce(c.proceeding_type,''),
 		c.status, coalesce(c.court_name,''), c.created_at, c.updated_at,
 		(c.owner_id = $1) AS is_owner
 		FROM cases c
 		LEFT JOIN case_collaborations cc ON cc.case_id = c.id AND cc.user_id = $1 AND cc.revoked_at IS NULL
 		WHERE c.deleted_at IS NULL AND (c.owner_id = $1 OR cc.user_id IS NOT NULL)
 		AND ($2 = '' OR c.status = $2)
-		AND ($3 = '' OR (c.title || ' ' || coalesce(c.cause,'')) ILIKE '%' || $3 || '%')
+		AND ($3 = '' OR (c.title || ' ' || coalesce(c.cause,'')) ILIKE '%' || $3 || '%'
+		     OR c.case_number ILIKE '%' || $3 || '%' OR c.court_case_number ILIKE '%' || $3 || '%')
 		ORDER BY c.updated_at DESC LIMIT 100`, user.ID, status, query)
 	if err != nil {
 		writeServerError(w, r, err)
@@ -53,18 +58,24 @@ func (a *API) listCases(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id, ownerID uuid.UUID
 		var title, cause, businessType, stage, caseStatus, courtName string
+		var caseNumber, courtCaseNumber, category, proceeding string
 		var createdAt, updatedAt time.Time
 		var owner bool
-		if err := rows.Scan(&id, &ownerID, &title, &cause, &businessType, &stage, &caseStatus, &courtName, &createdAt, &updatedAt, &owner); err != nil {
+		if err := rows.Scan(&id, &ownerID, &title, &cause, &businessType, &stage, &caseNumber, &courtCaseNumber, &category, &proceeding, &caseStatus, &courtName, &createdAt, &updatedAt, &owner); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
 		result = append(result, map[string]any{
 			"id": id, "ownerId": ownerID, "title": title, "cause": cause,
 			"businessType": businessType, "stage": stage, "status": caseStatus,
+			"caseNumber": caseNumber, "courtCaseNumber": courtCaseNumber, "caseCategory": category, "proceedingType": proceeding,
 			"courtName": courtName, "createdAt": createdAt, "updatedAt": updatedAt,
 			"isOwner": owner,
 		})
+	}
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": result, "nextCursor": nil})
 }
@@ -90,14 +101,72 @@ func (a *API) createCase(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_STAGE", "stage is invalid")
 		return
 	}
-	var id uuid.UUID
-	err := a.DB.QueryRow(r.Context(), `INSERT INTO cases(owner_id,title,cause,business_type,stage,court_name,private_notes) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`, user.ID, strings.TrimSpace(input.Title), input.Cause, input.BusinessType, input.Stage, input.CourtName, input.PrivateNotes).Scan(&id)
+	args, selectedClient, ok := input.args(w, r)
+	if !ok {
+		return
+	}
+	for _, party := range input.Parties {
+		if strings.TrimSpace(party.Name) == "" || strings.TrimSpace(party.PartyRole) == "" {
+			writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "each party requires name and partyRole")
+			return
+		}
+		if party.UseCaseClient && (party.ClientID != nil || (selectedClient == nil && input.NewClient == nil)) {
+			writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "useCaseClient requires a case client and cannot be combined with party clientId")
+			return
+		}
+	}
+	ctx := r.Context()
+	tx, err := a.DB.Begin(ctx)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
+	defer tx.Rollback(ctx)
+	clientID, ok := resolveCaseClient(w, r, tx, user.ID, selectedClient, input.NewClient)
+	if !ok {
+		return
+	}
+	args["owner"], args["title"], args["cause"] = user.ID, strings.TrimSpace(input.Title), input.Cause
+	args["business"], args["stage"], args["court_name"], args["notes"] = input.BusinessType, input.Stage, input.CourtName, input.PrivateNotes
+	args["client_id"] = clientID
+	id, err := insertCase(ctx, tx, args)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	partyIDs := make([]uuid.UUID, 0, len(input.Parties))
+	for _, party := range input.Parties {
+		if party.UseCaseClient {
+			party.ClientID = clientID
+		} else if party.ClientID != nil && !requireOwnedCaseClient(w, r, tx, user.ID, *party.ClientID) {
+			return
+		}
+		partyID, err := insertCaseParty(ctx, tx, id, party.partyInput)
+		if err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		partyIDs = append(partyIDs, partyID)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
 	a.audit(r.Context(), &user.ID, "create", "case", &id, nil)
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id})
+	if input.NewClient != nil {
+		a.audit(ctx, &user.ID, "create", "client", clientID, nil)
+	}
+	for _, partyID := range partyIDs {
+		a.audit(ctx, &user.ID, "create", "case_party", &partyID, map[string]any{"case_id": id})
+	}
+	result := map[string]any{"id": id}
+	if clientID != nil {
+		result["clientId"] = clientID
+	}
+	if len(partyIDs) > 0 {
+		result["partyIds"] = partyIDs
+	}
+	writeJSON(w, http.StatusCreated, result)
 }
 
 func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +183,27 @@ func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
 	var ownerID uuid.UUID
 	var title, cause, businessType, stage, status, courtName, privateNotes string
 	var createdAt, updatedAt time.Time
-	err = a.DB.QueryRow(r.Context(), `SELECT owner_id,title,coalesce(cause,''),business_type,stage,status,coalesce(court_name,''),coalesce(private_notes,''),created_at,updated_at FROM cases WHERE id = $1 AND deleted_at IS NULL`, caseID).Scan(&ownerID, &title, &cause, &businessType, &stage, &status, &courtName, &privateNotes, &createdAt, &updatedAt)
+	var hearingAt *time.Time
+	var clientID *uuid.UUID
+	var details []byte
+	err = a.DB.QueryRow(r.Context(), `SELECT c.owner_id,c.title,coalesce(c.cause,''),c.business_type,c.stage,c.status,
+		coalesce(c.court_name,''),coalesce(c.private_notes,''),c.created_at,c.updated_at,cl.id,c.hearing_at,
+		jsonb_build_object(
+			'caseNumber',coalesce(c.case_number,''),'courtCaseNumber',coalesce(c.court_case_number,''),
+			'caseCategory',coalesce(c.case_category,''),'proceedingType',coalesce(c.proceeding_type,''),
+			'engagementDate',c.engagement_date,'representationSide',coalesce(c.representation_side,''),
+			'representationAuthority',coalesce(c.representation_authority,''),
+			'courtDivision',coalesce(c.court_division,''),'courtAddress',coalesce(c.court_address,''),
+			'judgeName',coalesce(c.judge_name,''),'judgePhone',coalesce(c.judge_phone,''),
+			'clerkName',coalesce(c.clerk_name,''),'clerkPhone',coalesce(c.clerk_phone,''),
+			'intakeDate',c.intake_date,'filingDate',c.filing_date,'limitationDate',c.limitation_date,
+			'facts',coalesce(c.facts,''),'claims',coalesce(c.claims,''),'disputeIssues',coalesce(c.dispute_issues,''),
+			'opposingLawyerName',coalesce(c.opposing_lawyer_name,''),'opposingLawFirm',coalesce(c.opposing_law_firm,''),
+			'opposingLawyerPhone',coalesce(c.opposing_lawyer_phone,'')
+		)
+		FROM cases c LEFT JOIN clients cl ON cl.id=c.client_id AND cl.owner_id=$2 AND cl.deleted_at IS NULL
+		WHERE c.id=$1 AND c.deleted_at IS NULL`, caseID, user.ID).
+		Scan(&ownerID, &title, &cause, &businessType, &stage, &status, &courtName, &privateNotes, &createdAt, &updatedAt, &clientID, &hearingAt, &details)
 	if err == pgx.ErrNoRows {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
@@ -123,9 +212,17 @@ func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	item = map[string]any{"id": caseID, "ownerId": ownerID, "title": title, "cause": cause, "businessType": businessType, "stage": stage, "status": status, "courtName": courtName, "createdAt": createdAt, "updatedAt": updatedAt}
+	item = map[string]any{"id": caseID, "ownerId": ownerID, "title": title, "cause": cause, "businessType": businessType, "stage": stage, "status": status, "courtName": courtName, "createdAt": createdAt, "updatedAt": updatedAt, "hearingAt": nil}
+	if err := json.Unmarshal(details, &item); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if hearingAt != nil {
+		item["hearingAt"] = hearingAt.UTC()
+	}
 	if ownerID == user.ID {
 		item["privateNotes"] = privateNotes
+		item["clientId"] = clientID
 	}
 	writeJSON(w, http.StatusOK, item)
 }
@@ -170,7 +267,43 @@ func (a *API) updateCase(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_STAGE", "stage is invalid")
 		return
 	}
-	result, err := a.DB.Exec(r.Context(), `UPDATE cases SET title=COALESCE($1,title), cause=CASE WHEN $2::text IS NULL THEN cause ELSE $2 END, business_type=COALESCE($3,business_type), stage=COALESCE($4,stage), court_name=CASE WHEN $5::text IS NULL THEN court_name ELSE $5 END, private_notes=CASE WHEN $6::text IS NULL THEN private_notes ELSE $6 END, version=version+1, updated_at=now() WHERE id=$7 AND owner_id=$8 AND deleted_at IS NULL`, nullableTrimmed(input.Title), nullableTrimmed(input.Cause), nullableTrimmed(input.BusinessType), nullableTrimmed(input.Stage), nullableTrimmed(input.CourtName), nullableTrimmed(input.PrivateNotes), caseID, user.ID)
+	args, selectedClient, ok := input.args(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	tx, err := a.DB.Begin(ctx)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	clientID, ok := resolveCaseClient(w, r, tx, user.ID, selectedClient, input.NewClient)
+	if !ok {
+		return
+	}
+	args["case_id"], args["owner"], args["client_id"] = caseID, user.ID, clientID
+	args["title"], args["cause"], args["business"] = nullableTrimmed(input.Title), nullableTrimmed(input.Cause), nullableTrimmed(input.BusinessType)
+	args["stage"], args["court_name"], args["notes"] = nullableTrimmed(input.Stage), nullableTrimmed(input.CourtName), nullableTrimmed(input.PrivateNotes)
+	result, err := tx.Exec(ctx, `UPDATE cases SET
+		title=COALESCE(@title,title), cause=COALESCE(@cause,cause), business_type=COALESCE(@business,business_type),
+		stage=COALESCE(@stage,stage), court_name=COALESCE(@court_name,court_name), private_notes=COALESCE(@notes,private_notes),
+		case_number=COALESCE(@case_number,case_number), court_case_number=COALESCE(@court_case_number,court_case_number),
+		case_category=COALESCE(@category,case_category), proceeding_type=COALESCE(@proceeding,proceeding_type),
+		client_id=CASE WHEN @set_client THEN @client_id ELSE client_id END,
+		engagement_date=CASE WHEN @clear_engagement_date THEN NULL ELSE COALESCE(@engagement_date,engagement_date) END,
+		representation_side=COALESCE(@side,representation_side), representation_authority=COALESCE(@authority,representation_authority),
+		court_division=COALESCE(@division,court_division), court_address=COALESCE(@court_address,court_address),
+		judge_name=COALESCE(@judge_name,judge_name), judge_phone=COALESCE(@judge_phone,judge_phone),
+		clerk_name=COALESCE(@clerk_name,clerk_name), clerk_phone=COALESCE(@clerk_phone,clerk_phone),
+		intake_date=CASE WHEN @clear_intake_date THEN NULL ELSE COALESCE(@intake_date,intake_date) END,
+		filing_date=CASE WHEN @clear_filing_date THEN NULL ELSE COALESCE(@filing_date,filing_date) END,
+		hearing_at=CASE WHEN @clear_hearing_at THEN NULL ELSE COALESCE(@hearing_at,hearing_at) END,
+		limitation_date=CASE WHEN @clear_limitation_date THEN NULL ELSE COALESCE(@limitation_date,limitation_date) END,
+		facts=COALESCE(@facts,facts), claims=COALESCE(@claims,claims), dispute_issues=COALESCE(@issues,dispute_issues),
+		opposing_lawyer_name=COALESCE(@opposing_name,opposing_lawyer_name), opposing_law_firm=COALESCE(@opposing_firm,opposing_law_firm),
+		opposing_lawyer_phone=COALESCE(@opposing_phone,opposing_lawyer_phone), version=version+1, updated_at=now()
+		WHERE id=@case_id AND owner_id=@owner AND deleted_at IS NULL`, args)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -178,6 +311,13 @@ func (a *API) updateCase(w http.ResponseWriter, r *http.Request) {
 	if result.RowsAffected() == 0 {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if input.NewClient != nil {
+		a.audit(ctx, &user.ID, "create", "client", clientID, nil)
 	}
 	a.audit(r.Context(), &user.ID, "update", "case", &caseID, map[string]any{"owner": owner})
 	a.getCase(w, r)
@@ -372,7 +512,10 @@ func (a *API) listParties(w http.ResponseWriter, r *http.Request) {
 	if !a.caseAccessOrNotFound(w, r, caseID) {
 		return
 	}
-	rows, err := a.DB.Query(r.Context(), `SELECT id,name,party_role,client_id,necessary_fields,created_at,updated_at FROM case_parties WHERE case_id=$1 ORDER BY created_at`, caseID)
+	user, _ := currentUser(r.Context())
+	rows, err := a.DB.Query(r.Context(), `SELECT p.id,p.name,p.party_role,c.id,p.necessary_fields,p.created_at,p.updated_at
+		FROM case_parties p LEFT JOIN clients c ON c.id=p.client_id AND c.owner_id=$2 AND c.deleted_at IS NULL
+		WHERE p.case_id=$1 ORDER BY p.created_at,p.id`, caseID, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -389,12 +532,11 @@ func (a *API) listParties(w http.ResponseWriter, r *http.Request) {
 			writeServerError(w, r, err)
 			return
 		}
-		visibleClientID := clientID
-		user, _ := currentUser(r.Context())
-		if clientID != nil && !a.clientOwnedBy(r, user.ID, *clientID) {
-			visibleClientID = nil
-		}
-		items = append(items, map[string]any{"id": id, "name": name, "partyRole": role, "clientId": visibleClientID, "necessaryData": rawJSON(fields), "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, map[string]any{"id": id, "name": name, "partyRole": role, "clientId": clientID, "necessaryData": rawJSON(fields), "createdAt": createdAt, "updatedAt": updatedAt})
+	}
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -427,15 +569,19 @@ func (a *API) createParty(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "client not found")
 		return
 	}
-	data := mustJSON(input.NecessaryData)
-	var id uuid.UUID
-	err = a.DB.QueryRow(r.Context(), `INSERT INTO case_parties(case_id,client_id,name,party_role,necessary_fields) VALUES($1,$2,$3,$4,$5) RETURNING id`, caseID, input.ClientID, strings.TrimSpace(input.Name), strings.TrimSpace(input.PartyRole), data).Scan(&id)
+	id, err := insertCaseParty(r.Context(), a.DB, caseID, input)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
 	a.audit(r.Context(), &user.ID, "create", "case_party", &id, map[string]any{"case_id": caseID})
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id})
+}
+
+func insertCaseParty(ctx context.Context, q rowQuerier, caseID uuid.UUID, input partyInput) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := q.QueryRow(ctx, `INSERT INTO case_parties(case_id,client_id,name,party_role,necessary_fields) VALUES($1,$2,$3,$4,$5) RETURNING id`, caseID, input.ClientID, strings.TrimSpace(input.Name), strings.TrimSpace(input.PartyRole), mustJSON(input.NecessaryData)).Scan(&id)
+	return id, err
 }
 
 func (a *API) updateParty(w http.ResponseWriter, r *http.Request) {
@@ -511,5 +657,3 @@ func mustJSON(value any) []byte {
 	data, _ := json.Marshal(value)
 	return data
 }
-
-var _ = pgx.ErrNoRows

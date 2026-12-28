@@ -48,9 +48,9 @@ func testAPI(t *testing.T) *API {
 
 func testUser(t *testing.T,a *API,role string) User {
 	t.Helper()
-	u:=User{ID:uuid.New(),DisplayName:"测试用户",Role:role,Status:"active"}
+	u:=User{ID:uuid.New(),DisplayName:"测试用户",Role:"lawyer",Status:"active",IsAdmin:role=="admin"}
 	u.Email=u.ID.String()+"@example.org"
-	_,err:=a.DB.Exec(context.Background(),`INSERT INTO users(id,email,display_name,password_hash,role) VALUES($1,$2,$3,'unused',$4)`,u.ID,u.Email,u.DisplayName,u.Role)
+	_,err:=a.DB.Exec(context.Background(),`INSERT INTO users(id,email,display_name,password_hash,role,is_admin) VALUES($1,$2,$3,'unused',$4,$5)`,u.ID,u.Email,u.DisplayName,u.Role,u.IsAdmin)
 	if err!=nil {t.Fatal(err)}
 	return u
 }
