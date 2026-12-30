@@ -189,7 +189,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 ## 法规目录与原版预览
 
-API 和 Worker 默认启用法规目录同步和原版下载。使用前需应用包括 `00023_flk_catalog_batch.sql` 在内的最新迁移。若已有 `.env` 显式设置 `JURIONA_FLK_ENABLED=false`，它仍会关闭官网请求；改为 `true` 或移除这一项后，重启 API 和 Worker 即可启用。服务启动不会主动同步目录。
+API 和 Worker 默认启用法规目录同步和原版下载。使用前需应用包括 `00024_legal_article_search.sql` 在内的最新迁移。若已有 `.env` 显式设置 `JURIONA_FLK_ENABLED=false`，它仍会关闭官网请求；改为 `true` 或移除这一项后，重启 API 和 Worker 即可启用。服务启动不会主动同步目录。
 
 有管理权限的账号调用 `POST /admin/laws/sync/batch`（例如 `{"pageSize":100}`）一次提交目录同步。Worker 每页完成后至少间隔 3 秒再请求下一页，只导入目录元数据。可用 `q` 限定搜索词、`maxPages` 限定本次页数；省略时同步该查询的所有页，最多到第 10000 页。`POST /admin/laws/sync` 仍可手动导入单页。
 
@@ -205,10 +205,10 @@ API 和 Worker 默认启用法规目录同步和原版下载。使用前需应�
 
 同步由管理员手动发起；服务不定时刷新目录。官网目录的页码可能在两次同步之间变化，续跑用于节省已经处理的页，无法替代从第 1 页完整刷新。
 
-1. 列表通过 `GET /laws?q=民法典&limit=20&offset=0` 搜索本地目录。可传 `documentType=法律` 或 `documentType=行政法规` 之类的类别，值使用目录条目返回的 `documentType`。类别精确匹配，可与 `q` 组合；查看全部时省略 `documentType`。服务端先筛选再分页，切换类别或关键词时把 `offset` 重置为 `0`，`hasMore` 为 `true` 时继续分页。`sourceVersionId` 区分官网版本；以 `publishedOn`、`effectiveOn` 和 `validityStatus` 显示版本信息。
-2. 用户点开后先请求 `GET /laws/{lawID}`。`original.status` 已是 `ready` 就直接预览；否则可发送 `POST /laws/{lawID}/download`（无请求体）。服务端已有文件时返回 `200`，排队或下载中返回 `202`，同一版本共享下载任务。官网有 PDF 时优先下载 PDF，只有 DOCX 时直接保存 DOCX 原文件。
-3. `202` 后轮询法规详情。`original.status` 变为 `ready` 时，带 Bearer token 请求 `original.previewUrl`（已含 `/api/v1`），按 `original.format`（`pdf` 或 `docx`）选择客户端阅读器。接口同时返回对应的 `Content-Type` 和文件扩展名。无法加请求头的阅读器可先由客户端请求文件字节，再以相应扩展名保存到临时目录并打开。预览接口支持 HTTP Range；`original.downloadedAt` 可用来显示下载时间。
-4. `failed` 时显示重试或打开官网；官网没有 PDF 或 DOCX、接口不可用或未开启时，可以直接打开 `sourceUrl`。已入库的 `articles` 照常返回，下载不会自动拆分或核验条文。同一法规的不同官网版本独立保存，案件引用仍用对应的本地版本 ID。
+1. `GET /laws?q=诉讼时效&documentType=法律&limit=20&offset=0` 同时搜索本地法规标题、文号、已入库条号和正文。切换关键词或类别时重置 `offset`。每部法规最多返回 3 个 `matchedArticles`（`articleId`、`articleNumber` 和 `snippet`），无法定位到具体条文的正文命中通过 `bodySnippet` 返回。仅同步目录的法规暂时不能命中正文。
+2. 用户点开时请求 `GET /laws/{lawID}`，第一次打开会自动排队下载。优先取 DOCX，缺少时取官网 WPS 版，两者都没有时使用 PDF。Worker 保存原件并尝试自动提取正文和条文；旧缓存再次打开时会尝试补建索引，无需重下。轮询详情即可等待，下载或入库失败后可调用 `POST /laws/{lawID}/download` 重试。
+3. `original.status=ready` 后，带 Bearer token 请求 `original.previewUrl`。根据 `original.format`（`docx`、`wps`、`doc` 或 `pdf`）选择客户端阅读器；返回的始终是原始文件，不做预览格式转换。`original.indexStatus=indexed` 表示正文已可搜索；`failed` 时仍可查看已缓存原件或打开 `sourceUrl`。同一法规的官网版本分别索引，案件引用仍指向对应版本。
+4. DOCX 可由 Worker 直接读取。二进制 WPS/DOC 需要 `soffice`，PDF 文字层需要 `pdftotext`；Compose 镜像包含这两个程序。本机部署时需另外安装。扫描件和无法提取文字的文件仍可预览，但不会生成正文索引。自动提取的条文应与原件核对。
 
 ## 文件上传与下载
 

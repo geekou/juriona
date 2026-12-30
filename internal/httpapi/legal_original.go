@@ -24,6 +24,7 @@ const legalDOCXMIME = "application/vnd.openxmlformats-officedocument.wordprocess
 type legalOriginal struct {
 	Status       string     `json:"status"`
 	Format       string     `json:"format,omitempty"`
+	IndexStatus  string     `json:"indexStatus,omitempty"`
 	JobID        *uuid.UUID `json:"jobId,omitempty"`
 	PreviewURL   string     `json:"previewUrl,omitempty"`
 	DownloadedAt *time.Time `json:"downloadedAt,omitempty"`
@@ -35,23 +36,27 @@ func (original *legalOriginal) setReady(lawID uuid.UUID, storageKey string) {
 	// Storage keys already encode the format, including pre-existing PDFs.
 	original.Format = strings.TrimPrefix(filepath.Ext(storageKey), ".")
 	original.PreviewURL = "/api/v1/laws/" + lawID.String() + "/content"
-	original.JobID = nil
 }
 
-func (a *API) legalOriginalStatus(ctx context.Context, lawID uuid.UUID) (legalOriginal, error) {
+func legalOriginalStatus(ctx context.Context, q rowQuerier, lawID uuid.UUID) (legalOriginal, error) {
 	var original legalOriginal
 	var key string
-	err := a.DB.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT CASE WHEN o.document_id IS NOT NULL THEN 'ready'
 		            WHEN d.flk_version_id IS NULL THEN 'unavailable'
 		            ELSE coalesce(j.status,'not_downloaded') END,
-		       j.id,o.downloaded_at,coalesce(o.byte_size,0),coalesce(o.storage_key,'')
+		       j.id,o.downloaded_at,coalesce(o.byte_size,0),coalesce(o.storage_key,''),
+		       CASE WHEN o.index_status<>'indexed' AND j.status IN ('queued','running','failed') THEN j.status
+		            ELSE coalesce(o.index_status,'') END
 		FROM legal_documents d LEFT JOIN legal_originals o ON o.document_id=d.id
 		LEFT JOIN LATERAL (SELECT id,status FROM jobs WHERE kind='legal_original' AND payload->>'lawId'=d.id::text
 		                  ORDER BY (status IN ('queued','running')) DESC,created_at DESC,id DESC LIMIT 1) j ON true WHERE d.id=$1`, lawID).
-		Scan(&original.Status, &original.JobID, &original.DownloadedAt, &original.ByteSize, &key)
+		Scan(&original.Status, &original.JobID, &original.DownloadedAt, &original.ByteSize, &key, &original.IndexStatus)
 	if original.Status == "ready" {
 		original.setReady(lawID, key)
+		if original.IndexStatus != "queued" && original.IndexStatus != "running" {
+			original.JobID = nil
+		}
 	}
 	return original, err
 }
@@ -64,60 +69,60 @@ func (a *API) requestLegalOriginal(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	user, _ := currentUser(ctx)
+	original, err := a.prepareLegalOriginal(ctx, user.ID, lawID, true)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "legal document not found")
+	case err != nil:
+		writeServerError(w, r, err)
+	case original.Status == "unavailable":
+		writeError(w, r, http.StatusConflict, "LEGAL_ORIGINAL_UNAVAILABLE", "no official original is linked to this version")
+	case original.Status == "ready":
+		writeJSON(w, http.StatusOK, original)
+	case !a.Config.FLKEnabled && original.Status != "queued" && original.Status != "running":
+		writeError(w, r, http.StatusServiceUnavailable, "FLK_DISABLED", "FLK access is disabled")
+	default:
+		writeJSON(w, http.StatusAccepted, original)
+	}
+}
+
+func (a *API) prepareLegalOriginal(ctx context.Context, userID, lawID uuid.UUID, retry bool) (legalOriginal, error) {
 	tx, err := a.DB.Begin(ctx)
 	if err != nil {
-		writeServerError(w, r, err)
-		return
+		return legalOriginal{}, err
 	}
 	defer tx.Rollback(ctx)
 	var versionID *string
-	err = tx.QueryRow(ctx, `SELECT flk_version_id FROM legal_documents WHERE id=$1 FOR NO KEY UPDATE`, lawID).Scan(&versionID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "legal document not found")
-		return
+	if err := tx.QueryRow(ctx, `SELECT flk_version_id FROM legal_documents WHERE id=$1 FOR NO KEY UPDATE`, lawID).Scan(&versionID); err != nil {
+		return legalOriginal{}, err
 	}
-	if err != nil {
-		writeServerError(w, r, err)
-		return
+	original, err := legalOriginalStatus(ctx, tx, lawID)
+	if err != nil || versionID == nil {
+		return original, err
 	}
-	var original legalOriginal
-	var key string
-	err = tx.QueryRow(ctx, `SELECT downloaded_at,byte_size,storage_key FROM legal_originals WHERE document_id=$1`, lawID).
-		Scan(&original.DownloadedAt, &original.ByteSize, &key)
-	if err == nil {
-		original.setReady(lawID, key)
-		writeJSON(w, http.StatusOK, original)
-		return
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		writeServerError(w, r, err)
-		return
-	}
-	if versionID == nil {
-		writeError(w, r, http.StatusConflict, "LEGAL_ORIGINAL_UNAVAILABLE", "no official original is linked to this version")
-		return
-	}
-	if !a.Config.FLKEnabled {
-		writeError(w, r, http.StatusServiceUnavailable, "FLK_DISABLED", "FLK access is disabled")
-		return
+	cached := original.Status == "ready"
+	if cached {
+		if original.IndexStatus != "pending" && !(retry && original.IndexStatus == "failed") {
+			return original, nil
+		}
+	} else if !a.Config.FLKEnabled || (original.Status != "not_downloaded" && !(retry && original.Status == "failed")) {
+		return original, nil
 	}
 	var jobID uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id,status FROM jobs WHERE kind='legal_original' AND payload->>'lawId'=$1 AND status IN ('queued','running')`, lawID.String()).Scan(&jobID, &original.Status)
-	if errors.Is(err, pgx.ErrNoRows) {
-		original.Status = "queued"
-		err = tx.QueryRow(ctx, `INSERT INTO jobs(kind,owner_id,payload) VALUES('legal_original',$1,$2) RETURNING id`,
-			user.ID, mustJSON(map[string]any{"lawId": lawID})).Scan(&jobID)
-	}
-	if err != nil {
-		writeServerError(w, r, err)
-		return
+	if err := tx.QueryRow(ctx, `INSERT INTO jobs(kind,owner_id,payload) VALUES('legal_original',$1,$2) RETURNING id`,
+		userID, mustJSON(map[string]any{"lawId": lawID})).Scan(&jobID); err != nil {
+		return original, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeServerError(w, r, err)
-		return
+		return original, err
 	}
 	original.JobID = &jobID
-	writeJSON(w, http.StatusAccepted, original)
+	if cached {
+		original.IndexStatus = "queued"
+	} else {
+		original.Status = "queued"
+	}
+	return original, nil
 }
 
 func (a *API) previewLegalOriginal(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +147,10 @@ func (a *API) previewLegalOriginal(w http.ResponseWriter, r *http.Request) {
 		contentType, filename = "application/pdf", "law.pdf"
 	case ".docx":
 		contentType, filename = legalDOCXMIME, "law.docx"
+	case ".wps":
+		contentType, filename = "application/x-kingsoft-wps", "law.wps"
+	case ".doc":
+		contentType, filename = "application/msword", "law.doc"
 	default:
 		writeError(w, r, http.StatusNotFound, "LEGAL_ORIGINAL_UNAVAILABLE", "official file format is not supported")
 		return
@@ -166,23 +175,30 @@ func (a *API) previewLegalOriginal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) runLegalOriginalJob(ctx context.Context, jobID, leaseToken uuid.UUID, payload []byte) error {
-	if !a.Config.FLKEnabled {
-		return fmt.Errorf("FLK access is disabled")
-	}
 	var input struct {
 		LawID uuid.UUID `json:"lawId"`
 	}
 	if err := json.Unmarshal(payload, &input); err != nil {
 		return err
 	}
-	var versionID string
-	var cached bool
-	if err := a.DB.QueryRow(ctx, `SELECT flk_version_id,EXISTS(SELECT 1 FROM legal_originals WHERE document_id=$1)
-		FROM legal_documents WHERE id=$1 AND flk_version_id IS NOT NULL`, input.LawID).Scan(&versionID, &cached); err != nil {
+	var versionID, cachedKey, indexStatus string
+	if err := a.DB.QueryRow(ctx, `SELECT d.flk_version_id,coalesce(o.storage_key,''),coalesce(o.index_status,'')
+		FROM legal_documents d LEFT JOIN legal_originals o ON o.document_id=d.id
+		WHERE d.id=$1 AND d.flk_version_id IS NOT NULL`, input.LawID).Scan(&versionID, &cachedKey, &indexStatus); err != nil {
 		return err
 	}
-	if cached {
+	if indexStatus == "indexed" {
 		return nil
+	}
+	if cachedKey != "" {
+		path, err := safeExistingStoragePath(a.Config.FileStorageDir, cachedKey)
+		if err != nil {
+			return fmt.Errorf("cached official original is not accessible")
+		}
+		return a.saveLegalOriginalIndex(ctx, jobID, leaseToken, input.LawID, nil, cachedKey, path, 0, nil)
+	}
+	if !a.Config.FLKEnabled {
+		return fmt.Errorf("FLK access is disabled")
 	}
 	if !flkVersionID.MatchString(versionID) {
 		return fmt.Errorf("invalid FLK version ID")
@@ -196,8 +212,10 @@ func (a *API) runLegalOriginalJob(ctx context.Context, jobID, leaseToken uuid.UU
 	var details struct {
 		flkMetadata
 		Files struct {
-			PDF  string `json:"ossPdfPath"`
-			Word string `json:"ossWordPath"`
+			PDF     string `json:"ossPdfPath"`
+			Word    string `json:"ossWordPath"`
+			WPS     string `json:"ossWpsPath"`
+			WordOFD string `json:"ossWordOfdPath"`
 		} `json:"ossFile"`
 	}
 	if err := json.Unmarshal(result.Data, &details); err != nil || details.ID != versionID {
@@ -206,16 +224,19 @@ func (a *API) runLegalOriginalJob(ctx context.Context, jobID, leaseToken uuid.UU
 	if err := details.normalize(); err != nil {
 		return err
 	}
-	var format string
+	var format, requestedFormat string
+	wordPath := strings.TrimSpace(details.Files.Word)
 	switch {
+	case wordPath != "" && strings.EqualFold(filepath.Ext(wordPath), ".docx"):
+		format, requestedFormat = "docx", "docx"
+	case wordPath != "" || strings.TrimSpace(details.Files.WPS) != "" || strings.TrimSpace(details.Files.WordOFD) != "":
+		format, requestedFormat = "wps", "wps"
 	case strings.TrimSpace(details.Files.PDF) != "":
-		format = "pdf"
-	case strings.TrimSpace(details.Files.Word) != "":
-		format = "docx"
+		format, requestedFormat = "pdf", "pdf"
 	default:
-		return fmt.Errorf("no official PDF or DOCX found for this FLK version")
+		return fmt.Errorf("no official Word or PDF file found for this FLK version")
 	}
-	query := url.Values{"bbbs": {versionID}, "format": {format}, "fileId": {""}}
+	query := url.Values{"bbbs": {versionID}, "format": {requestedFormat}, "fileId": {""}}
 	result, err = readFLK(ctx, client, http.MethodGet, "/law-search/download/pc?"+query.Encode(), nil)
 	if err != nil {
 		return err
@@ -225,6 +246,12 @@ func (a *API) runLegalOriginalJob(ctx context.Context, jobID, leaseToken uuid.UU
 	}
 	if err := json.Unmarshal(result.Data, &download); err != nil {
 		return fmt.Errorf("invalid FLK original link response")
+	}
+	if parsed, err := url.Parse(download.URL); err == nil && requestedFormat == "wps" {
+		switch ext := strings.ToLower(filepath.Ext(parsed.Path)); ext {
+		case ".docx", ".doc", ".wps":
+			format = ext[1:]
+		}
 	}
 	key := filepath.ToSlash(filepath.Join("legal-originals", uuid.NewString()+"."+format))
 	path, err := safeStoragePath(a.Config.FileStorageDir, key)
@@ -241,6 +268,19 @@ func (a *API) runLegalOriginalJob(ctx context.Context, jobID, leaseToken uuid.UU
 			_ = os.Remove(path)
 		}
 	}()
+	return a.saveLegalOriginalIndex(ctx, jobID, leaseToken, input.LawID, &details.flkMetadata, key, path, size, &saved)
+}
+
+func (a *API) saveLegalOriginalIndex(ctx context.Context, jobID, leaseToken, lawID uuid.UUID, metadata *flkMetadata, key, path string, size int64, saved *bool) error {
+	format := strings.TrimPrefix(filepath.Ext(key), ".")
+	text, extractErr := extractLegalText(ctx, path, format)
+	indexStatus := "indexed"
+	if extractErr != nil || text == "" {
+		indexStatus = "failed"
+		text = ""
+		a.Logger.Warn("could not index official original", "law_id", lawID, "format", format, "error", extractErr)
+	}
+	articles := splitLegalArticles(text)
 	tx, err := a.DB.Begin(ctx)
 	if err != nil {
 		return err
@@ -250,18 +290,27 @@ func (a *API) runLegalOriginalJob(ctx context.Context, jobID, leaseToken uuid.UU
 	if err := tx.QueryRow(ctx, `SELECT id FROM jobs WHERE id=$1 AND lease_token=$2 AND status='running' FOR UPDATE`, jobID, leaseToken).Scan(&locked); err != nil {
 		return err
 	}
-	if err := upsertFLKDocument(ctx, tx, details.flkMetadata); err != nil {
+	if metadata != nil {
+		if err := upsertFLKDocument(ctx, tx, *metadata); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO legal_originals(document_id,storage_key,byte_size,index_status,body_text) VALUES($1,$2,$3,$4,$5)`,
+			lawID, key, size, indexStatus, nullableString(text)); err != nil {
+			return err
+		}
+	} else if _, err := tx.Exec(ctx, `UPDATE legal_originals SET index_status=$2,body_text=$3 WHERE document_id=$1`, lawID, indexStatus, nullableString(text)); err != nil {
 		return err
 	}
-	inserted, err := tx.Exec(ctx, `INSERT INTO legal_originals(document_id,storage_key,byte_size) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, input.LawID, key, size)
-	if err != nil {
+	if err := indexLegalArticles(ctx, tx, lawID, articles); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE jobs SET status='completed',completed_at=now(),lease_token=NULL,locked_at=NULL WHERE id=$1`, jobID); err != nil {
 		return err
 	}
 	// Keep a successfully written file if the commit outcome is uncertain.
-	saved = inserted.RowsAffected() == 1
+	if saved != nil {
+		*saved = true
+	}
 	return tx.Commit(ctx)
 }
 
@@ -284,11 +333,14 @@ func downloadFLKOriginal(ctx context.Context, client *http.Client, sourceURL, pa
 		return 0, fmt.Errorf("FLK original file unavailable or larger than 64 MiB")
 	}
 	reader := bufio.NewReader(io.LimitReader(res.Body, maxBytes+1))
-	magic := "%PDF-"
-	if format == "docx" {
-		magic = "PK\x03\x04"
-	}
-	if prefix, err := reader.Peek(len(magic)); err != nil || string(prefix) != magic {
+	prefix, _ := reader.Peek(8)
+	const zipSignature = "PK\x03\x04"
+	const compoundSignature = "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+	isZIP := strings.HasPrefix(string(prefix), zipSignature)
+	if !(format == "pdf" && strings.HasPrefix(string(prefix), "%PDF-")) &&
+		!(format == "docx" && isZIP) &&
+		!(format == "doc" && string(prefix) == compoundSignature) &&
+		!(format == "wps" && (string(prefix) == compoundSignature || isZIP)) {
 		return 0, fmt.Errorf("FLK did not return the expected %s file", format)
 	}
 	if err := ensureStoragePath(path); err != nil {
@@ -304,7 +356,7 @@ func downloadFLKOriginal(ctx context.Context, client *http.Client, sourceURL, pa
 		_ = os.Remove(path)
 		return 0, fmt.Errorf("FLK original download was incomplete or exceeded 64 MiB")
 	}
-	if format == "docx" && !hasDOCXParts(path) {
+	if isZIP && !hasDOCXParts(path) {
 		_ = os.Remove(path)
 		return 0, fmt.Errorf("FLK did not return a DOCX document")
 	}

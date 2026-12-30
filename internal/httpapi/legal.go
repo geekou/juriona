@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -34,13 +35,33 @@ func (a *API) listLegalDocuments(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rows, err := a.DB.Query(r.Context(), `
-		SELECT d.id,title,document_type,coalesce(issuing_authority,''),coalesce(document_number,''),coalesce(source_url,''),
-		       published_on,effective_on,expired_on,validity_status,verification_status,flk_version_id,catalog_synced_at,
-		       o.document_id IS NOT NULL
-		FROM legal_documents d LEFT JOIN legal_originals o ON o.document_id=d.id
-		WHERE ($1 = '' OR title ILIKE '%' || $1 || '%' OR document_number ILIKE '%' || $1 || '%')
-		  AND ($2 = '' OR d.document_type = $2)
-		ORDER BY coalesce(effective_on,published_on) DESC NULLS LAST, title,d.id LIMIT $3 OFFSET $4`, query, documentTypeFilter, limit+1, offset)
+		WITH page AS (
+			SELECT d.id,title,document_type,coalesce(issuing_authority,'') AS authority,
+			       coalesce(document_number,'') AS number,coalesce(source_url,'') AS source_url,
+			       published_on,effective_on,expired_on,validity_status,verification_status,flk_version_id,catalog_synced_at,
+			       o.document_id IS NOT NULL AS original_ready
+			FROM legal_documents d LEFT JOIN legal_originals o ON o.document_id=d.id
+			WHERE ($2 = '' OR d.document_type = $2) AND ($1 = ''
+				OR title ILIKE '%' || $1 || '%' OR document_number ILIKE '%' || $1 || '%'
+				OR d.id IN (SELECT document_id FROM legal_articles WHERE content ILIKE '%' || $1 || '%' OR article_number ILIKE '%' || $1 || '%')
+				OR d.id IN (SELECT document_id FROM legal_originals WHERE body_text ILIKE '%' || $1 || '%'))
+			ORDER BY coalesce(effective_on,published_on) DESC NULLS LAST,title,d.id LIMIT $3 OFFSET $4
+		)
+		SELECT page.*,coalesce(matches.articles,'[]'),
+		       CASE WHEN matches.articles IS NULL AND $1 <> '' AND o.body_text ILIKE '%' || $1 || '%'
+		            THEN substring(o.body_text FROM greatest(1,strpos(lower(o.body_text),lower($1))-35) FOR 145) ELSE '' END
+		FROM page LEFT JOIN legal_originals o ON o.document_id=page.id
+		LEFT JOIN LATERAL (
+			SELECT jsonb_agg(jsonb_build_object('articleId',id,'articleNumber',article_number,'snippet',snippet)
+			                 ORDER BY position NULLS LAST,article_number,id) AS articles FROM (
+				SELECT id,article_number,position,
+				       substring(content FROM greatest(1,strpos(lower(content),lower($1))-35) FOR 145) AS snippet
+				FROM legal_articles WHERE $1 <> '' AND document_id=page.id
+				AND (content ILIKE '%' || $1 || '%' OR article_number ILIKE '%' || $1 || '%')
+				ORDER BY position NULLS LAST,article_number,id LIMIT 3
+			) hit
+		) matches ON true
+		ORDER BY coalesce(effective_on,published_on) DESC NULLS LAST,title,page.id`, query, documentTypeFilter, limit+1, offset)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -54,11 +75,13 @@ func (a *API) listLegalDocuments(w http.ResponseWriter, r *http.Request) {
 		var catalogSyncedAt *time.Time
 		var versionID *string
 		var originalReady bool
-		if err := rows.Scan(&id, &title, &documentType, &authority, &number, &sourceURL, &published, &effective, &expired, &validity, &verification, &versionID, &catalogSyncedAt, &originalReady); err != nil {
+		var matches json.RawMessage
+		var bodySnippet string
+		if err := rows.Scan(&id, &title, &documentType, &authority, &number, &sourceURL, &published, &effective, &expired, &validity, &verification, &versionID, &catalogSyncedAt, &originalReady, &matches, &bodySnippet); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
-		items = append(items, map[string]any{"id": id, "title": title, "documentType": documentType, "issuingAuthority": authority, "documentNumber": number, "sourceUrl": sourceURL, "publishedOn": published, "effectiveOn": effective, "expiredOn": expired, "validityStatus": validity, "verificationStatus": verification, "sourceVersionId": versionID, "catalogSyncedAt": catalogSyncedAt, "originalReady": originalReady})
+		items = append(items, map[string]any{"id": id, "title": title, "documentType": documentType, "issuingAuthority": authority, "documentNumber": number, "sourceUrl": sourceURL, "publishedOn": published, "effectiveOn": effective, "expiredOn": expired, "validityStatus": validity, "verificationStatus": verification, "sourceVersionId": versionID, "catalogSyncedAt": catalogSyncedAt, "originalReady": originalReady, "matchedArticles": matches, "bodySnippet": bodySnippet})
 	}
 	if err := rows.Err(); err != nil {
 		writeServerError(w, r, err)
@@ -90,12 +113,16 @@ func (a *API) getLegalDocument(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	original, err := a.legalOriginalStatus(r.Context(), lawID)
+	original, err := legalOriginalStatus(r.Context(), a.DB, lawID)
+	if err == nil && versionID != nil && ((a.Config.FLKEnabled && original.Status == "not_downloaded") || original.IndexStatus == "pending") {
+		user, _ := currentUser(r.Context())
+		original, err = a.prepareLegalOriginal(r.Context(), user.ID, lawID, false)
+	}
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	rows, err := a.DB.Query(r.Context(), `SELECT id,article_number,coalesce(heading,''),content FROM legal_articles WHERE document_id=$1 ORDER BY article_number`, lawID)
+	rows, err := a.DB.Query(r.Context(), `SELECT id,article_number,coalesce(heading,''),content FROM legal_articles WHERE document_id=$1 ORDER BY position NULLS LAST,article_number,id`, lawID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return

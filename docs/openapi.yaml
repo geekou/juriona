@@ -763,9 +763,9 @@ paths:
     get:
       tags: [Legal]
       security: [{bearerAuth: []}]
-      summary: 搜索本地法规目录
+      summary: 搜索本地法规目录及已入库法条
       parameters:
-        - {in: query, name: q, schema: {type: string}, description: 按法规标题或文号搜索}
+        - {in: query, name: q, schema: {type: string}, description: 匹配法规标题、文号、已入库条号或正文。只搜索本地数据。}
         - {in: query, name: documentType, schema: {type: string}, example: 行政法规, description: 精确匹配目录条目返回的法规类别。可与 q 结合，筛选后再分页；省略或留空时返回所有类别。}
         - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 200, default: 200}}
         - {in: query, name: offset, schema: {type: integer, minimum: 0, maximum: 1000000, default: 0}}
@@ -786,6 +786,7 @@ paths:
       tags: [Legal]
       security: [{bearerAuth: []}]
       summary: 法规版本详情、已入库条文和原版状态
+      description: 首次打开官网法规时自动排队下载原版；旧缓存会排队补建正文索引。轮询详情不会重复创建任务，失败后使用下载接口重试。
       parameters: [{in: path, name: lawID, required: true, schema: {type: string, format: uuid}}]
       responses:
         '200': {description: 可轮询 original.status 查看下载进度, content: {application/json: {schema: {$ref: '#/components/schemas/LegalCatalogDetail'}}}}
@@ -795,8 +796,8 @@ paths:
     post:
       tags: [Legal]
       security: [{bearerAuth: []}]
-      summary: 按需下载该版本的官方原版
-      description: 优先下载 PDF，官网未提供 PDF 时下载 DOCX 原文件。已缓存时立即返回；同一版本的进行中任务会复用。等待期间轮询法规详情。
+      summary: 按需下载官方原版或重试正文入库
+      description: 优先下载 DOCX，没有时取官网 WPS 版，两者均无时保留 PDF 兜底。已缓存时可立即预览，未入库正文会在后台处理。同一版本的进行中任务会复用。
       parameters: [{in: path, name: lawID, required: true, schema: {type: string, format: uuid}}]
       responses:
         '200': {description: 官方原版已就绪, content: {application/json: {schema: {$ref: '#/components/schemas/LegalOriginal'}}}}
@@ -815,15 +816,19 @@ paths:
         - {in: header, name: Range, schema: {type: string}, example: bytes=0-1023}
       responses:
         '200':
-          description: 官方 PDF 或 DOCX 原文件
+          description: 官方 DOCX、WPS、DOC 或 PDF 原文件
           content:
             application/pdf: {schema: {type: string, format: binary}}
             application/vnd.openxmlformats-officedocument.wordprocessingml.document: {schema: {type: string, format: binary}}
+            application/x-kingsoft-wps: {schema: {type: string, format: binary}}
+            application/msword: {schema: {type: string, format: binary}}
         '206':
           description: 部分文件内容
           content:
             application/pdf: {schema: {type: string, format: binary}}
             application/vnd.openxmlformats-officedocument.wordprocessingml.document: {schema: {type: string, format: binary}}
+            application/x-kingsoft-wps: {schema: {type: string, format: binary}}
+            application/msword: {schema: {type: string, format: binary}}
             multipart/byteranges: {schema: {type: string, format: binary}}
         '400': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
@@ -1044,6 +1049,16 @@ components:
         - type: object
           properties:
             originalReady: {type: boolean}
+            matchedArticles:
+              type: array
+              maxItems: 3
+              items:
+                type: object
+                properties:
+                  articleId: {type: string, format: uuid}
+                  articleNumber: {type: string}
+                  snippet: {type: string}
+            bodySnippet: {type: string, description: 正文命中但没有可定位的条文时提供的片段}
     LegalCatalogDetail:
       allOf:
         - $ref: '#/components/schemas/LegalCatalogFields'
@@ -1052,7 +1067,7 @@ components:
             summary: {type: string}
             articles:
               type: array
-              description: 已入库的结构化条文，官方原版文件不自动拆分
+              description: 已入库的结构化条文，自动提取结果以官方原文件为准
               items:
                 type: object
                 properties:
@@ -1066,7 +1081,8 @@ components:
       required: [status]
       properties:
         status: {type: string, enum: [unavailable, not_downloaded, queued, running, failed, ready]}
-        format: {type: string, enum: [pdf, docx], description: ready 时返回，由客户端选择对应阅读器}
+        format: {type: string, enum: [docx, wps, doc, pdf], description: ready 时返回实际存储的原件格式，由客户端选择对应阅读器}
+        indexStatus: {type: string, enum: [pending, queued, running, indexed, failed], description: 已缓存原件的正文入库状态；失败时原件仍可打开}
         jobId: {type: string, format: uuid}
         previewUrl: {type: string, description: 已含 /api/v1 前缀的原版预览路径}
         downloadedAt: {type: string, format: date-time}

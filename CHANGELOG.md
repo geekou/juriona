@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Prefer official DOCX and fall back to WPS or PDF. Opening a catalog entry queues the download and text indexing; law searches can return matching article numbers and excerpts. Apply migration `00024` before starting the updated API and Worker.
 - Expand case intake with case numbers, hearing dates, parties and client links. Add upcoming hearings, yearly and monthly case counts, and a client's linked-case list.
 - Add shared and personal navigation with account-level favorites, ordering and visibility. Bootstrap the first lawyer with management permission; use `isAdmin` in clients instead of `role=admin`.
 - Keep finance focused on income and expense entries with date filtering and summaries. Remove bill, line-item and payment routes; retain existing database records.

@@ -53,9 +53,11 @@ go run ./cmd/juriona-migrate -command up
 go run ./cmd/juriona-migrate -command status
 ```
 
-确认最新迁移 `00023_flk_catalog_batch.sql` 已显示应用时间。在当前终端运行 `go run ./cmd/juriona-api`，API 会在首次启动时创建具备管理权限的律师，并将随机初始密码写入 `./data/initial-lawyer.secret`。可用 `JURIONA_INITIAL_LAWYER_EMAIL` 和 `JURIONA_INITIAL_LAWYER_PASSWORD_FILE` 指定邮箱和密码文件路径；若该路径已有密码文件，则使用其中的密码。已有具备管理权限的账号时，API 不会创建账号或重写密码。
+确认最新迁移 `00024_legal_article_search.sql` 已显示应用时间。在当前终端运行 `go run ./cmd/juriona-api`，API 会在首次启动时创建具备管理权限的律师，并将随机初始密码写入 `./data/initial-lawyer.secret`。可用 `JURIONA_INITIAL_LAWYER_EMAIL` 和 `JURIONA_INITIAL_LAWYER_PASSWORD_FILE` 指定邮箱和密码文件路径；若该路径已有密码文件，则使用其中的密码。已有具备管理权限的账号时，API 不会创建账号或重写密码。
 
 另开终端，进入项目根目录，按上面的步骤加载同一份 `.env`，运行 `go run ./cmd/juriona-worker`。
+
+Worker 可直接提取 DOCX 法规正文。需要为二进制 WPS/DOC 和带文字层的 PDF 建索引时，请为本机 Worker 安装 `soffice`（LibreOffice Writer）和 `pdftotext`（Poppler）。Compose 镜像已包含这两个程序。
 
 ### 验证与生产配置
 

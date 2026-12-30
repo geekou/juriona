@@ -27,7 +27,6 @@ func TestFLKCatalogAndOriginal(t *testing.T) {
 	lawyer := testUser(t, a, "lawyer")
 	const older = "0123456789abcdef0123456789abcdef"
 	const newer = "1123456789abcdef0123456789abcdef"
-	const pdf = "%PDF-1.7\nfixture\n%%EOF\n"
 	makeArchive := func(parts map[string]string) string {
 		t.Helper()
 		var buf bytes.Buffer
@@ -46,10 +45,12 @@ func TestFLKCatalogAndOriginal(t *testing.T) {
 		}
 		return buf.String()
 	}
-	docx := makeArchive(map[string]string{"[Content_Types].xml": "<Types/>", "word/document.xml": "<document/>"})
-	plainZIP := makeArchive(map[string]string{"readme.txt": "not a word document"})
+	docx := makeArchive(map[string]string{"[Content_Types].xml": "<Types/>", "word/document.xml": `<w:document xmlns:w="` + wordNamespace + `"><w:body>
+		<w:p><w:r><w:t>施行说明，用于正文检索。</w:t></w:r></w:p>
+		<w:p><w:r><w:t>第一条　诉讼</w:t></w:r><w:r><w:t>时效从规定之日起计算。</w:t></w:r></w:p>
+		<w:p><w:r><w:t>第二条</w:t></w:r></w:p><w:p><w:r><w:t>申请应当提交材料。</w:t></w:r></w:p>
+		<w:p><w:r><w:t>第二条之一　另行规定。</w:t></w:r></w:p></w:body></w:document>`})
 	downloads := 0
-	validPDF := false
 	validDOCX := false
 	a.flkTransport = flkTestTransport(func(r *http.Request) (*http.Response, error) {
 		var body string
@@ -70,31 +71,28 @@ func TestFLKCatalogAndOriginal(t *testing.T) {
 			case newer:
 				body = fmt.Sprintf(`{"code":200,"data":{"bbbs":%q,"title":"测试法","flxz":"法律","sxx":3,"ossFile":{"ossPdfPath":"prod/test.pdf","ossWordPath":"prod/test.docx"}}}`, newer)
 			case older:
-				body = fmt.Sprintf(`{"code":200,"data":{"bbbs":%q,"title":"测试法","flxz":"法律","sxx":2,"ossFile":{"ossPdfPath":null,"ossWordPath":"prod/old.docx"}}}`, older)
+				body = fmt.Sprintf(`{"code":200,"data":{"bbbs":%q,"title":"测试法","flxz":"法律","sxx":2,"ossFile":{"ossPdfPath":"prod/old.pdf","ossWordPath":"prod/old.wps"}}}`, older)
 			default:
 				t.Fatalf("unexpected version: %s", r.URL)
 			}
 		case "flk.npc.gov.cn/law-search/download/pc":
 			id, format := r.URL.Query().Get("bbbs"), r.URL.Query().Get("format")
 			switch {
-			case id == newer && format == "pdf":
-				body = `{"code":200,"data":{"url":"https://` + flkFileHost + `/prod/test.pdf?signature=fixture"}}`
-			case id == older && format == "docx":
-				body = `{"code":200,"data":{"url":"https://` + flkFileHost + `/prod/old.docx?signature=fixture"}}`
+			case id == newer && format == "docx":
+				body = `{"code":200,"data":{"url":"https://` + flkFileHost + `/prod/test.docx?signature=fixture"}}`
+			case id == older && format == "wps":
+				body = `{"code":200,"data":{"url":"https://` + flkFileHost + `/prod/old.wps?signature=fixture"}}`
 			default:
 				t.Fatalf("unexpected original request: %s", r.URL)
 			}
-		case flkFileHost + "/prod/test.pdf":
+		case flkFileHost + "/prod/test.docx":
 			downloads++
 			body = "<html>unavailable</html>"
-			if validPDF {
-				body = pdf
-			}
-		case flkFileHost + "/prod/old.docx":
-			body = plainZIP
 			if validDOCX {
 				body = docx
 			}
+		case flkFileHost + "/prod/old.wps":
+			body = docx // An OOXML Word file with a .wps extension.
 		default:
 			t.Fatalf("unexpected FLK request: %s", r.URL)
 		}
@@ -122,8 +120,15 @@ func TestFLKCatalogAndOriginal(t *testing.T) {
 		t.Fatalf("unexpected catalog metadata: %v", law)
 	}
 	path := "/laws/" + law["id"].(string)
+	if results := callAPI(t, a, lawyer, http.MethodGet, "/laws?q=诉讼时效", "", 200)["items"].([]any); len(results) != 0 {
+		t.Fatalf("unindexed original was searchable: %v", results)
+	}
 	callAPI(t, a, lawyer, http.MethodGet, path+"/content", "", 404)
-	job := callAPI(t, a, lawyer, http.MethodPost, path+"/download", "", 202)["jobId"].(string)
+	opening := callAPI(t, a, lawyer, http.MethodGet, path, "", 200)["original"].(map[string]any)
+	if opening["status"] != "queued" {
+		t.Fatalf("opening a law did not start the download: %v", opening)
+	}
+	job := opening["jobId"].(string)
 	if duplicate := callAPI(t, a, admin, http.MethodPost, path+"/download", "", 202); duplicate["jobId"] != job {
 		t.Fatalf("duplicate download was queued: %v", duplicate)
 	}
@@ -140,9 +145,9 @@ func TestFLKCatalogAndOriginal(t *testing.T) {
 	executeJob(job, 3)
 	failed := callAPI(t, a, lawyer, http.MethodGet, path, "", 200)["original"].(map[string]any)
 	if failed["status"] != "failed" || failed["previewUrl"] != nil {
-		t.Fatalf("non-PDF was accepted: %v", failed)
+		t.Fatalf("non-document was accepted: %v", failed)
 	}
-	validPDF = true
+	validDOCX = true
 	retry := callAPI(t, a, lawyer, http.MethodPost, path+"/download", "", 202)["jobId"].(string)
 	if retry == job {
 		t.Fatal("retry reused the failed job")
@@ -150,12 +155,28 @@ func TestFLKCatalogAndOriginal(t *testing.T) {
 	executeJob(retry, 1)
 	detail := callAPI(t, a, lawyer, http.MethodGet, path, "", 200)
 	original := detail["original"].(map[string]any)
-	if original["status"] != "ready" || original["format"] != "pdf" || original["previewUrl"] != "/api/v1"+path+"/content" || original["downloadedAt"] == nil || detail["effectiveOn"] == nil {
+	if original["status"] != "ready" || original["format"] != "docx" || original["indexStatus"] != "indexed" || original["previewUrl"] != "/api/v1"+path+"/content" || original["downloadedAt"] == nil || detail["effectiveOn"] == nil {
 		t.Fatalf("unexpected original status: %v", detail)
+	}
+	articles := detail["articles"].([]any)
+	if len(articles) != 3 || articles[0].(map[string]any)["articleNumber"] != "第一条" || articles[2].(map[string]any)["articleNumber"] != "第二条之一" {
+		t.Fatalf("unexpected articles: %v", articles)
+	}
+	results := callAPI(t, a, lawyer, http.MethodGet, "/laws?q=诉讼时效&documentType=法律", "", 200)["items"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("expected one searchable version, got %v", results)
+	}
+	matches := results[0].(map[string]any)["matchedArticles"].([]any)
+	if len(matches) != 1 || matches[0].(map[string]any)["articleNumber"] != "第一条" || !strings.Contains(matches[0].(map[string]any)["snippet"].(string), "诉讼时效") {
+		t.Fatalf("unexpected article search matches: %v", matches)
+	}
+	results = callAPI(t, a, lawyer, http.MethodGet, "/laws?q=施行说明", "", 200)["items"].([]any)
+	if len(results) != 1 || !strings.Contains(results[0].(map[string]any)["bodySnippet"].(string), "施行说明") || len(results[0].(map[string]any)["matchedArticles"].([]any)) != 0 {
+		t.Fatalf("unexpected unnumbered body match: %v", results)
 	}
 	callAPI(t, a, lawyer, http.MethodPost, path+"/download", "", 200)
 	if downloads != 2 {
-		t.Fatalf("PDF downloaded %d times", downloads)
+		t.Fatalf("DOCX downloaded %d times", downloads)
 	}
 	preview := func(path, byteRange string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -172,31 +193,44 @@ func TestFLKCatalogAndOriginal(t *testing.T) {
 		a.Routes().ServeHTTP(w, req)
 		return w
 	}
-	w := preview(path, "bytes=0-4")
-	if w.Code != http.StatusPartialContent || w.Header().Get("Content-Type") != "application/pdf" || w.Body.String() != "%PDF-" {
-		t.Fatalf("preview did not serve a partial PDF: %d %v %q", w.Code, w.Header(), w.Body.String())
+	w := preview(path, "bytes=0-3")
+	if w.Code != http.StatusPartialContent || w.Header().Get("Content-Type") != legalDOCXMIME || w.Body.String() != "PK\x03\x04" {
+		t.Fatalf("preview did not serve a partial DOCX: %d %v %q", w.Code, w.Header(), w.Body.String())
+	}
+	w = preview(path, "")
+	if w.Body.String() != docx {
+		t.Fatal("DOCX original bytes changed")
+	}
+	if _, err := a.DB.Exec(ctx, `UPDATE legal_originals SET index_status='pending' WHERE document_id=$1`, law["id"]); err != nil {
+		t.Fatal(err)
 	}
 	oldPath := "/laws/" + items[1].(map[string]any)["id"].(string)
 	a.Config.FLKEnabled = false
 	callAPI(t, a, lawyer, http.MethodPost, oldPath+"/download", "", 503)
-	callAPI(t, a, lawyer, http.MethodPost, path+"/download", "", 200)
+	cached := callAPI(t, a, lawyer, http.MethodGet, path, "", 200)["original"].(map[string]any)
+	if cached["status"] != "ready" || cached["indexStatus"] != "queued" {
+		t.Fatalf("cached original not queued for indexing: %v", cached)
+	}
+	executeJob(cached["jobId"].(string), 1)
+	if downloads != 2 {
+		t.Fatalf("cached original fetched remotely again: %d", downloads)
+	}
+	if indexed := callAPI(t, a, lawyer, http.MethodGet, path, "", 200); indexed["articles"].([]any)[0].(map[string]any)["id"] != articles[0].(map[string]any)["id"] {
+		t.Fatal("reindexing changed an existing article ID")
+	}
 	a.Config.FLKEnabled = true
 	wordJob := callAPI(t, a, lawyer, http.MethodPost, oldPath+"/download", "", 202)["jobId"].(string)
-	executeJob(wordJob, 3)
-	callAPI(t, a, lawyer, http.MethodGet, oldPath+"/content", "", 404)
-	validDOCX = true
-	wordJob = callAPI(t, a, lawyer, http.MethodPost, oldPath+"/download", "", 202)["jobId"].(string)
 	executeJob(wordJob, 1)
 	word := callAPI(t, a, lawyer, http.MethodGet, oldPath, "", 200)["original"].(map[string]any)
-	if word["status"] != "ready" || word["format"] != "docx" || word["previewUrl"] != "/api/v1"+oldPath+"/content" {
-		t.Fatalf("unexpected DOCX status: %v", word)
+	if word["status"] != "ready" || word["format"] != "wps" || word["indexStatus"] != "indexed" || word["previewUrl"] != "/api/v1"+oldPath+"/content" {
+		t.Fatalf("unexpected WPS status: %v", word)
 	}
-	if cached := callAPI(t, a, lawyer, http.MethodPost, oldPath+"/download", "", 200); cached["format"] != "docx" {
-		t.Fatalf("cached DOCX did not report its format: %v", cached)
+	if cached := callAPI(t, a, lawyer, http.MethodPost, oldPath+"/download", "", 200); cached["format"] != "wps" {
+		t.Fatalf("cached WPS did not report its format: %v", cached)
 	}
 	w = preview(oldPath, "")
-	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != legalDOCXMIME || w.Header().Get("Content-Disposition") != `inline; filename="law.docx"` || w.Body.String() != docx {
-		t.Fatalf("preview did not return the original DOCX: status=%d headers=%v", w.Code, w.Header())
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/x-kingsoft-wps" || w.Header().Get("Content-Disposition") != `inline; filename="law.wps"` || w.Body.String() != docx {
+		t.Fatalf("preview did not return the original WPS: status=%d headers=%v", w.Code, w.Header())
 	}
 }
 
