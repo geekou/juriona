@@ -14,7 +14,6 @@ type financialEntryInput struct {
 	CaseID      *uuid.UUID `json:"caseId"`
 	EntryType   string     `json:"entryType"`
 	Amount      string     `json:"amount"`
-	Currency    string     `json:"currency"`
 	OccurredOn  string     `json:"occurredOn"`
 	Category    string     `json:"category"`
 	Description string     `json:"description"`
@@ -27,16 +26,11 @@ func (a *API) listFinancialEntries(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	currency, ok := financialCurrencyFilter(w, r, query.Get("currency"))
-	if !ok {
-		return
-	}
 	rows, err := a.DB.Query(r.Context(), `
-		SELECT id,case_id,entry_type,amount_minor,currency,occurred_on,category,coalesce(description,''),created_at,updated_at
+		SELECT id,case_id,entry_type,amount_minor,occurred_on,category,coalesce(description,''),created_at,updated_at
 		FROM financial_entries WHERE owner_id=$1 AND deleted_at IS NULL
 		AND ($2::date IS NULL OR occurred_on >= $2) AND ($3::date IS NULL OR occurred_on <= $3)
-		AND ($4::text='' OR currency=$4)
-		ORDER BY occurred_on DESC,created_at DESC,id LIMIT 500`, user.ID, from, to, currency)
+		ORDER BY occurred_on DESC,created_at DESC,id LIMIT 500`, user.ID, from, to)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -46,15 +40,15 @@ func (a *API) listFinancialEntries(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id uuid.UUID
 		var caseID *uuid.UUID
-		var entryType, currency, category, description string
+		var entryType, category, description string
 		var amount int64
 		var occurredOn time.Time
 		var createdAt, updatedAt time.Time
-		if err := rows.Scan(&id, &caseID, &entryType, &amount, &currency, &occurredOn, &category, &description, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&id, &caseID, &entryType, &amount, &occurredOn, &category, &description, &createdAt, &updatedAt); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
-		items = append(items, map[string]any{"id": id, "caseId": caseID, "entryType": entryType, "amount": formatAmountMinor(amount), "currency": currency, "occurredOn": occurredOn.Format(time.DateOnly), "category": category, "description": description, "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, map[string]any{"id": id, "caseId": caseID, "entryType": entryType, "amount": formatAmountMinor(amount), "occurredOn": occurredOn.Format(time.DateOnly), "category": category, "description": description, "createdAt": createdAt, "updatedAt": updatedAt})
 	}
 	if err := rows.Err(); err != nil {
 		writeServerError(w, r, err)
@@ -84,14 +78,6 @@ func (a *API) createFinancialEntry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_DATE", "occurredOn must be YYYY-MM-DD")
 		return
 	}
-	if input.Currency == "" {
-		input.Currency = "CNY"
-	}
-	input.Currency = strings.ToUpper(strings.TrimSpace(input.Currency))
-	if !validCurrency(input.Currency) {
-		writeError(w, r, http.StatusBadRequest, "INVALID_CURRENCY", "currency must be a three-letter code")
-		return
-	}
 	if input.Category == "" {
 		input.Category = "general"
 	}
@@ -107,13 +93,13 @@ func (a *API) createFinancialEntry(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var id uuid.UUID
-	err = a.DB.QueryRow(r.Context(), `INSERT INTO financial_entries(owner_id,case_id,entry_type,amount_minor,currency,occurred_on,category,description) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`, user.ID, input.CaseID, input.EntryType, minor, input.Currency, date, input.Category, nullableString(input.Description)).Scan(&id)
+	err = a.DB.QueryRow(r.Context(), `INSERT INTO financial_entries(owner_id,case_id,entry_type,amount_minor,occurred_on,category,description) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`, user.ID, input.CaseID, input.EntryType, minor, date, input.Category, nullableString(input.Description)).Scan(&id)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
 	a.audit(r.Context(), &user.ID, "create", "financial_entry", &id, nil)
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "amount": formatAmountMinor(minor), "currency": input.Currency})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "amount": formatAmountMinor(minor)})
 }
 
 func (a *API) updateFinancialEntry(w http.ResponseWriter, r *http.Request) {
@@ -131,13 +117,6 @@ func (a *API) updateFinancialEntry(w http.ResponseWriter, r *http.Request) {
 	if input.EntryType != "" && input.EntryType != "income" && input.EntryType != "expense" {
 		writeError(w, r, http.StatusBadRequest, "INVALID_ENTRY_TYPE", "entryType must be income or expense")
 		return
-	}
-	if input.Currency != "" {
-		input.Currency = strings.ToUpper(strings.TrimSpace(input.Currency))
-		if !validCurrency(input.Currency) {
-			writeError(w, r, http.StatusBadRequest, "INVALID_CURRENCY", "currency must be a three-letter code")
-			return
-		}
 	}
 	var minor any
 	if input.Amount != "" {
@@ -157,7 +136,7 @@ func (a *API) updateFinancialEntry(w http.ResponseWriter, r *http.Request) {
 		}
 		date = v
 	}
-	res, err := a.DB.Exec(r.Context(), `UPDATE financial_entries SET entry_type=COALESCE(NULLIF($1,''),entry_type),amount_minor=COALESCE($2,amount_minor),currency=COALESCE(NULLIF($3,''),currency),occurred_on=COALESCE($4,occurred_on),category=COALESCE(NULLIF($5,''),category),description=COALESCE($6,description),updated_at=now() WHERE id=$7 AND owner_id=$8 AND deleted_at IS NULL`, input.EntryType, minor, input.Currency, date, input.Category, nullableString(input.Description), id, user.ID)
+	res, err := a.DB.Exec(r.Context(), `UPDATE financial_entries SET entry_type=COALESCE(NULLIF($1,''),entry_type),amount_minor=COALESCE($2,amount_minor),occurred_on=COALESCE($3,occurred_on),category=COALESCE(NULLIF($4,''),category),description=COALESCE($5,description),updated_at=now() WHERE id=$6 AND owner_id=$7 AND deleted_at IS NULL`, input.EntryType, minor, date, input.Category, nullableString(input.Description), id, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -185,25 +164,22 @@ func (a *API) financeSummary(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	currency, ok := financialCurrencyFilter(w, r, query.Get("currency"))
-	if !ok {
-		return
-	}
-	if currency == "" {
-		currency = "CNY"
-	}
 	var income, expense, balance string
+	var excludedLegacyEntryCount int64
+	// Retain the previous summary's default accounting unit. Historical
+	// entries in a different currency are never added to these totals.
 	err := a.DB.QueryRow(r.Context(), `
-		SELECT (income*0.01)::text,(expense*0.01)::text,((income-expense)*0.01)::text
-		FROM (SELECT coalesce(sum(amount_minor) FILTER(WHERE entry_type='income'),0) AS income,
-		             coalesce(sum(amount_minor) FILTER(WHERE entry_type='expense'),0) AS expense
+		SELECT (income*0.01)::text,(expense*0.01)::text,((income-expense)*0.01)::text,excluded
+		FROM (SELECT coalesce(sum(amount_minor) FILTER(WHERE entry_type='income' AND currency='CNY'),0) AS income,
+		             coalesce(sum(amount_minor) FILTER(WHERE entry_type='expense' AND currency='CNY'),0) AS expense,
+		             count(*) FILTER(WHERE currency<>'CNY') AS excluded
 		      FROM financial_entries WHERE owner_id=$1 AND deleted_at IS NULL
-		      AND occurred_on BETWEEN $2::date AND $3::date AND currency=$4) totals`, user.ID, from, to, currency).Scan(&income, &expense, &balance)
+		      AND occurred_on BETWEEN $2::date AND $3::date) totals`, user.ID, from, to).Scan(&income, &expense, &balance, &excludedLegacyEntryCount)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"from": fromValue, "to": toValue, "timezone": "UTC", "currency": currency, "income": income, "expense": expense, "balance": balance})
+	writeJSON(w, http.StatusOK, map[string]any{"from": fromValue, "to": toValue, "timezone": "UTC", "income": income, "expense": expense, "balance": balance, "excludedLegacyEntryCount": excludedLegacyEntryCount})
 }
 
 func financialDateRange(w http.ResponseWriter, r *http.Request, fromValue, toValue string) (*time.Time, *time.Time, bool) {
@@ -222,18 +198,6 @@ func financialDateRange(w http.ResponseWriter, r *http.Request, fromValue, toVal
 		return nil, nil, false
 	}
 	return from, to, true
-}
-
-func financialCurrencyFilter(w http.ResponseWriter, r *http.Request, value string) (string, bool) {
-	if value == "" {
-		return "", true
-	}
-	currency := strings.ToUpper(strings.TrimSpace(value))
-	if !validCurrency(currency) {
-		writeError(w, r, http.StatusBadRequest, "INVALID_CURRENCY", "currency must be a three-letter code")
-		return "", false
-	}
-	return currency, true
 }
 
 func parseAmountMinor(value string) (int64, error) {
@@ -275,18 +239,6 @@ func allDigits(value string) bool {
 	}
 	for _, character := range value {
 		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func validCurrency(value string) bool {
-	if len(value) != 3 {
-		return false
-	}
-	for _, character := range value {
-		if character < 'A' || character > 'Z' {
 			return false
 		}
 	}

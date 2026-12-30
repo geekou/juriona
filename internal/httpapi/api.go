@@ -36,10 +36,19 @@ type User struct {
 	HasAvatar   bool      `json:"hasAvatar"`
 	IsAdmin     bool      `json:"isAdmin"`
 	ID          uuid.UUID `json:"id"`
-	Email       string    `json:"email"`
+	Email       string    `json:"email,omitempty"`
+	Phone       string    `json:"phone,omitempty"`
+	Username    string    `json:"username,omitempty"`
 	DisplayName string    `json:"displayName"`
 	Role        string    `json:"role"`
 	Status      string    `json:"status"`
+}
+
+const userColumns = `u.id, COALESCE(u.email,''), COALESCE(u.phone,''), COALESCE(u.username,''),
+ u.display_name, u.role, u.status, u.avatar IS NOT NULL, u.is_admin`
+
+func (u *User) scanTargets() []any {
+	return []any{&u.ID, &u.Email, &u.Phone, &u.Username, &u.DisplayName, &u.Role, &u.Status, &u.HasAvatar, &u.IsAdmin}
 }
 
 type API struct {
@@ -104,6 +113,8 @@ func (a *API) Routes() http.Handler {
 			r.Get("/me", a.me)
 			r.Patch("/me", a.updateMe)
 			r.Put("/me/email", a.changeEmail)
+			r.Put("/me/phone", a.changePhone)
+			r.Put("/me/username", a.changeUsername)
 			r.Put("/me/password", a.changePassword)
 			r.Get("/me/avatar", a.getAvatar)
 			r.Put("/me/avatar", a.putAvatar)
@@ -122,6 +133,7 @@ func (a *API) Routes() http.Handler {
 			r.Get("/cases/{caseID}", a.getCase)
 			r.Patch("/cases/{caseID}", a.updateCase)
 			r.Post("/cases/{caseID}/close", a.closeCase)
+			r.Post("/cases/{caseID}/reopen", a.reopenCase)
 			r.Get("/cases/{caseID}/print", a.printCase)
 			r.Get("/cases/{caseID}/matters", a.listMatters)
 			r.Post("/cases/{caseID}/matters", a.createMatter)
@@ -184,7 +196,6 @@ func (a *API) Routes() http.Handler {
 			r.Post("/mail/drafts/{draftID}/attachments", a.attachMailDraft)
 			r.Post("/mail/drafts/{draftID}/send", a.sendMailDraft)
 			r.Post("/mail/drafts/{draftID}/resolve-sent", a.resolveMailDraftSent)
-			r.Post("/conflict-checks", a.createConflictCheck)
 			r.Get("/financial-entries", a.listFinancialEntries)
 			r.Post("/financial-entries", a.createFinancialEntry)
 			r.Patch("/financial-entries/{entryID}", a.updateFinancialEntry)
@@ -233,9 +244,9 @@ func (a *API) Routes() http.Handler {
 		r.Use(a.authenticate)
 		r.Use(a.requireAdmin)
 		r.Post("/api/v1/admin/invitations", a.createInvitation)
-	r.Post("/api/v1/admin/laws/sync", a.syncLegalCatalog)
-	r.Post("/api/v1/admin/laws/sync/batch", a.queueLegalCatalogBatch)
-	r.Get("/api/v1/admin/laws/sync/status", a.legalCatalogSyncStatus)
+		r.Post("/api/v1/admin/laws/sync", a.syncLegalCatalog)
+		r.Post("/api/v1/admin/laws/sync/batch", a.queueLegalCatalogBatch)
+		r.Get("/api/v1/admin/laws/sync/status", a.legalCatalogSyncStatus)
 		r.Get("/api/v1/admin/navigation", a.listDefaultNavigation)
 		r.Post("/api/v1/admin/navigation", a.createNavigation(true))
 		r.Put("/api/v1/admin/navigation/order", a.reorderNavigation(true))
@@ -351,11 +362,11 @@ func (a *API) authenticate(next http.Handler) http.Handler {
 		}
 		var user User
 		err := a.DB.QueryRow(r.Context(), `
-			SELECT u.id, u.email, u.display_name, u.role, u.status, u.avatar IS NOT NULL, u.is_admin
+			SELECT `+userColumns+`
 			FROM auth_sessions s JOIN users u ON u.id = s.user_id
 			WHERE s.access_token_hash = $1 AND s.revoked_at IS NULL
 			  AND s.access_expires_at > now() AND u.status = 'active'`, tokenHash(token)).Scan(
-			&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &user.HasAvatar, &user.IsAdmin)
+			user.scanTargets()...)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "session is invalid or expired")
 			return

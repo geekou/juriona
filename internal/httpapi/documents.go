@@ -42,7 +42,7 @@ func (a *API) listDocuments(w http.ResponseWriter, r *http.Request) {
 		var createdAt, updatedAt time.Time
 		var folderID, versionID *uuid.UUID
 		var versionNumber *int
-		var filename, contentType string
+		var filename, contentType *string
 		var scanStatus *string
 		var byteSize *int64
 		var sha256sum *string
@@ -51,10 +51,16 @@ func (a *API) listDocuments(w http.ResponseWriter, r *http.Request) {
 			writeServerError(w, r, err)
 			return
 		}
-		if ownerID != user.ID && visibility != "shared" {
-			continue
+		var latestVersion map[string]any
+		if versionCreatedAt != nil {
+			*versionCreatedAt = versionCreatedAt.UTC()
+			latestVersion = map[string]any{"id": versionID, "versionNumber": versionNumber, "filename": filename, "contentType": contentType, "byteSize": byteSize, "sha256": sha256sum, "scanStatus": scanStatus, "createdAt": versionCreatedAt, "uploadedAt": versionCreatedAt}
 		}
-		items = append(items, map[string]any{"id": id, "ownerId": ownerID, "folderId": folderID, "title": title, "visibility": visibility, "downloadAllowed": downloadAllowed, "createdAt": createdAt, "updatedAt": updatedAt, "latestVersion": map[string]any{"id": versionID, "versionNumber": versionNumber, "filename": filename, "contentType": contentType, "byteSize": byteSize, "sha256": sha256sum, "scanStatus": scanStatus, "createdAt": versionCreatedAt}})
+		items = append(items, map[string]any{"id": id, "ownerId": ownerID, "folderId": folderID, "title": title, "visibility": visibility, "downloadAllowed": downloadAllowed, "createdAt": createdAt, "updatedAt": updatedAt, "uploadedAt": createdAt.UTC(), "latestUploadedAt": versionCreatedAt, "latestVersion": latestVersion})
+	}
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -157,6 +163,7 @@ func (a *API) uploadDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var documentID, versionID uuid.UUID
+	var uploadedAt time.Time
 	tx, err := a.DB.Begin(r.Context())
 	if err != nil {
 		_ = os.Remove(storagePath)
@@ -170,7 +177,7 @@ func (a *API) uploadDocument(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	err = tx.QueryRow(r.Context(), `INSERT INTO document_versions(document_id,version_number,storage_key,original_filename,content_type,byte_size,sha256,uploaded_by,scan_status) VALUES($1,1,$2,$3,$4,$5,$6,$7,'pending') RETURNING id`, documentID, filepath.ToSlash(filepath.Join(contentID.String()[:2], contentID.String())), safeFilename(header.Filename), header.Header.Get("Content-Type"), written, hex.EncodeToString(hash.Sum(nil)), user.ID).Scan(&versionID)
+	err = tx.QueryRow(r.Context(), `INSERT INTO document_versions(document_id,version_number,storage_key,original_filename,content_type,byte_size,sha256,uploaded_by,scan_status) VALUES($1,1,$2,$3,$4,$5,$6,$7,'pending') RETURNING id,created_at`, documentID, filepath.ToSlash(filepath.Join(contentID.String()[:2], contentID.String())), safeFilename(header.Filename), header.Header.Get("Content-Type"), written, hex.EncodeToString(hash.Sum(nil)), user.ID).Scan(&versionID, &uploadedAt)
 	if err != nil {
 		_ = os.Remove(storagePath)
 		writeServerError(w, r, err)
@@ -194,7 +201,7 @@ func (a *API) uploadDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.audit(r.Context(), &user.ID, "create", "document", &documentID, map[string]any{"case_id": caseID, "version_id": versionID, "visibility": visibility})
-	writeJSON(w, http.StatusCreated, map[string]any{"id": documentID, "versionId": versionID, "size": written, "sha256": hex.EncodeToString(hash.Sum(nil)), "scanStatus": "pending", "scanJobId": queueJobID})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": documentID, "versionId": versionID, "size": written, "uploadedAt": uploadedAt.UTC(), "sha256": hex.EncodeToString(hash.Sum(nil)), "scanStatus": "pending", "scanJobId": queueJobID})
 }
 
 func (a *API) getDocument(w http.ResponseWriter, r *http.Request) {
@@ -216,13 +223,25 @@ func (a *API) getDocument(w http.ResponseWriter, r *http.Request) {
 	var title, visibility string
 	var downloadAllowed bool
 	var createdAt, updatedAt time.Time
+	var latestUploadedAt *time.Time
 	user, _ := currentUser(r.Context())
-	err = a.DB.QueryRow(r.Context(), `SELECT owner_id,folder_id,title,visibility,download_allowed,created_at,updated_at FROM documents WHERE id=$1 AND deleted_at IS NULL AND (owner_id=$2 OR visibility='shared')`, documentID, user.ID).Scan(&ownerID, &folderID, &title, &visibility, &downloadAllowed, &createdAt, &updatedAt)
-	if err != nil {
+	err = a.DB.QueryRow(r.Context(), `
+		SELECT d.owner_id,d.folder_id,d.title,d.visibility,d.download_allowed,d.created_at,d.updated_at,
+		       (SELECT v.created_at FROM document_versions v WHERE v.document_id=d.id ORDER BY v.version_number DESC LIMIT 1)
+		FROM documents d WHERE d.id=$1 AND d.deleted_at IS NULL AND (d.owner_id=$2 OR d.visibility='shared')`, documentID, user.ID).
+		Scan(&ownerID, &folderID, &title, &visibility, &downloadAllowed, &createdAt, &updatedAt, &latestUploadedAt)
+	if err == pgx.ErrNoRows {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": documentID, "caseId": caseID, "ownerId": ownerID, "folderId": folderID, "title": title, "visibility": visibility, "downloadAllowed": downloadAllowed, "createdAt": createdAt, "updatedAt": updatedAt})
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if latestUploadedAt != nil {
+		*latestUploadedAt = latestUploadedAt.UTC()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": documentID, "caseId": caseID, "ownerId": ownerID, "folderId": folderID, "title": title, "visibility": visibility, "downloadAllowed": downloadAllowed, "createdAt": createdAt, "updatedAt": updatedAt, "uploadedAt": createdAt.UTC(), "latestUploadedAt": latestUploadedAt})
 }
 
 func (a *API) updateDocument(w http.ResponseWriter, r *http.Request) {
@@ -364,7 +383,8 @@ func (a *API) uploadDocumentVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var versionID uuid.UUID
-	err = tx.QueryRow(r.Context(), `INSERT INTO document_versions(document_id,version_number,storage_key,original_filename,content_type,byte_size,sha256,uploaded_by,scan_status) SELECT $1,COALESCE(MAX(version_number),0)+1,$2,$3,$4,$5,$6,$7,'pending' FROM document_versions WHERE document_id=$1 RETURNING id`, documentID, filepath.ToSlash(filepath.Join(contentID.String()[:2], contentID.String())), safeFilename(header.Filename), header.Header.Get("Content-Type"), written, hex.EncodeToString(hash.Sum(nil)), user.ID).Scan(&versionID)
+	var uploadedAt time.Time
+	err = tx.QueryRow(r.Context(), `INSERT INTO document_versions(document_id,version_number,storage_key,original_filename,content_type,byte_size,sha256,uploaded_by,scan_status) SELECT $1,COALESCE(MAX(version_number),0)+1,$2,$3,$4,$5,$6,$7,'pending' FROM document_versions WHERE document_id=$1 RETURNING id,created_at`, documentID, filepath.ToSlash(filepath.Join(contentID.String()[:2], contentID.String())), safeFilename(header.Filename), header.Header.Get("Content-Type"), written, hex.EncodeToString(hash.Sum(nil)), user.ID).Scan(&versionID, &uploadedAt)
 	if err != nil {
 		_ = os.Remove(storagePath)
 		writeServerError(w, r, err)
@@ -388,7 +408,7 @@ func (a *API) uploadDocumentVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.audit(r.Context(), &user.ID, "create", "document_version", &versionID, map[string]any{"document_id": documentID, "case_id": caseID})
-	writeJSON(w, http.StatusCreated, map[string]any{"documentId": documentID, "versionId": versionID, "size": written, "sha256": hex.EncodeToString(hash.Sum(nil)), "scanStatus": "pending", "scanJobId": queueJobID})
+	writeJSON(w, http.StatusCreated, map[string]any{"documentId": documentID, "versionId": versionID, "size": written, "uploadedAt": uploadedAt.UTC(), "sha256": hex.EncodeToString(hash.Sum(nil)), "scanStatus": "pending", "scanJobId": queueJobID})
 }
 
 func (a *API) downloadDocument(w http.ResponseWriter, r *http.Request) {

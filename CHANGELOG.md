@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Apply migration `00025` before updating the API and Worker. Issue single-use invitation codes without an email restriction. Keep existing restricted codes valid for their original mailbox. Support email, phone and username for registration, sign-in and collaborator lookup. Confirm phone and username changes with the current password and revoke all sessions.
+- Let case owners reopen closed cases and show the first and latest document upload times. Retire the conflict-check endpoint while preserving historical records.
+- Remove currency fields from ledger requests, responses and new financial CSV files. Keep legacy amounts and report how many entries were excluded from the previous default summary unit.
+
 - Prefer official DOCX and fall back to WPS or PDF. Opening a catalog entry queues the download and text indexing; law searches can return matching article numbers and excerpts. Apply migration `00024` before starting the updated API and Worker.
 - Expand case intake with case numbers, hearing dates, parties and client links. Add upcoming hearings, yearly and monthly case counts, and a client's linked-case list.
 - Add shared and personal navigation with account-level favorites, ordering and visibility. Bootstrap the first lawyer with management permission; use `isAdmin` in clients instead of `role=admin`.

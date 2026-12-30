@@ -284,7 +284,7 @@ func (a *API) runAIRunJob(ctx context.Context, payload []byte) error {
 		return nil
 	}
 	var user User
-	if err := a.DB.QueryRow(ctx, `SELECT id,email,display_name,role,status,is_admin FROM users WHERE id=$1`, userID).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Role, &user.Status, &user.IsAdmin); err != nil {
+	if err := a.DB.QueryRow(ctx, `SELECT `+userColumns+` FROM users u WHERE u.id=$1`, userID).Scan(user.scanTargets()...); err != nil {
 		return err
 	}
 	var snapshot struct {
@@ -605,10 +605,10 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 	writer := csv.NewWriter(file)
 	switch kind {
 	case "financial_entries":
-		if err := writer.Write([]string{"id", "case_id", "entry_type", "amount", "currency", "occurred_on", "category", "description"}); err != nil {
+		if err := writer.Write([]string{"id", "case_id", "entry_type", "amount", "occurred_on", "category", "description"}); err != nil {
 			return err
 		}
-		query := `SELECT id,coalesce(case_id::text,''),entry_type,amount_minor,currency,occurred_on,category,coalesce(description,'') FROM financial_entries WHERE owner_id=$1 AND deleted_at IS NULL`
+		query := `SELECT id,coalesce(case_id::text,''),entry_type,amount_minor,occurred_on,category,coalesce(description,'') FROM financial_entries WHERE owner_id=$1 AND deleted_at IS NULL`
 		args := []any{ownerID}
 		if filter.From != "" {
 			query += " AND occurred_on >= $" + fmt.Sprint(len(args)+1) + "::date"
@@ -626,13 +626,13 @@ func (a *API) runExportJob(ctx context.Context, payload []byte) error {
 		defer rows.Close()
 		for rows.Next() {
 			var id uuid.UUID
-			var caseID, entryType, currency, category, description string
+			var caseID, entryType, category, description string
 			var amount int64
 			var date time.Time
-			if e := rows.Scan(&id, &caseID, &entryType, &amount, &currency, &date, &category, &description); e != nil {
+			if e := rows.Scan(&id, &caseID, &entryType, &amount, &date, &category, &description); e != nil {
 				return e
 			}
-			if e := writer.Write([]string{id.String(), csvSafeField(caseID), csvSafeField(entryType), formatAmountMinor(amount), csvSafeField(currency), date.Format("2006-01-02"), csvSafeField(category), csvSafeField(description)}); e != nil {
+			if e := writer.Write([]string{id.String(), csvSafeField(caseID), csvSafeField(entryType), formatAmountMinor(amount), date.Format("2006-01-02"), csvSafeField(category), csvSafeField(description)}); e != nil {
 				return e
 			}
 		}

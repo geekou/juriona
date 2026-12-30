@@ -1,10 +1,8 @@
 package httpapi
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"io"
 	"net/http"
-	stdmail "net/mail"
 	"strings"
 	"time"
 
@@ -41,17 +39,9 @@ func (a *API) rotateSecurityKey(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) createInvitation(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	var input struct {
-		Email string `json:"email"`
-	}
-	if err := decodeJSON(r, &input); err != nil || strings.TrimSpace(input.Email) == "" {
-		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "email is required")
-		return
-	}
-	input.Email = strings.TrimSpace(input.Email)
-	parsed, parseErr := stdmail.ParseAddress(input.Email)
-	if parseErr != nil || parsed.Address != input.Email {
-		writeError(w, r, http.StatusBadRequest, "INVALID_MAIL_ADDRESS", "email must be a single mailbox address")
+	var input *struct{}
+	if err := decodeJSON(r, &input); (err != nil && err != io.EOF) || (err == nil && input == nil) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "send an empty body or an empty JSON object")
 		return
 	}
 	token, err := newToken()
@@ -61,17 +51,17 @@ func (a *API) createInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 	expiresAt := time.Now().UTC().Add(a.Config.InvitationTTL)
 	var id uuid.UUID
-	err = a.DB.QueryRow(r.Context(), `INSERT INTO invitations(email,token_hash,invited_by,expires_at) VALUES($1,$2,$3,$4) RETURNING id`, input.Email, tokenHash(token), user.ID, expiresAt).Scan(&id)
+	err = a.DB.QueryRow(r.Context(), `INSERT INTO invitations(token_hash,invited_by,expires_at) VALUES($1,$2,$3) RETURNING id`, tokenHash(token), user.ID, expiresAt).Scan(&id)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	a.audit(r.Context(), &user.ID, "create", "invitation", &id, map[string]any{"email": input.Email})
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "email": input.Email, "token": token, "expiresAt": expiresAt})
+	a.audit(r.Context(), &user.ID, "create", "invitation", &id, nil)
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "token": token, "expiresAt": expiresAt})
 }
 
 func (a *API) listUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.DB.Query(r.Context(), `SELECT id,email,display_name,role,status,is_admin,created_at,updated_at FROM users ORDER BY created_at DESC LIMIT 200`)
+	rows, err := a.DB.Query(r.Context(), `SELECT `+userColumns+`, u.created_at,u.updated_at FROM users u ORDER BY u.created_at DESC LIMIT 200`)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -79,15 +69,17 @@ func (a *API) listUsers(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	items := make([]map[string]any, 0)
 	for rows.Next() {
-		var id uuid.UUID
-		var email, name, role, status string
-		var isAdmin bool
+		var user User
 		var createdAt, updatedAt time.Time
-		if err := rows.Scan(&id, &email, &name, &role, &status, &isAdmin, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(append(user.scanTargets(), &createdAt, &updatedAt)...); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
-		items = append(items, map[string]any{"id": id, "email": email, "displayName": name, "role": role, "status": status, "isAdmin": isAdmin, "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, map[string]any{"id": user.ID, "email": nullableString(user.Email), "phone": nullableString(user.Phone), "username": nullableString(user.Username), "displayName": user.DisplayName, "role": user.Role, "status": user.Status, "isAdmin": user.IsAdmin, "createdAt": createdAt, "updatedAt": updatedAt})
+	}
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -273,9 +265,4 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 		items = append(items, map[string]any{"id": id, "resourceType": resourceType, "headline": headline, "summary": summary, "updatedAt": updatedAt})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
-}
-
-func invitationTokenHash(token string) string {
-	hash := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(hash[:])
 }

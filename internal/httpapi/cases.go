@@ -40,7 +40,7 @@ func (a *API) listCases(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.DB.Query(r.Context(), `
 		SELECT c.id, c.owner_id, c.title, coalesce(c.cause,''), c.business_type, c.stage,
 		       coalesce(c.case_number,''), coalesce(c.court_case_number,''), coalesce(c.case_category,''), coalesce(c.proceeding_type,''),
-		c.status, coalesce(c.court_name,''), c.created_at, c.updated_at,
+		c.status, coalesce(c.court_name,''), c.created_at, c.updated_at, c.closed_at,
 		(c.owner_id = $1) AS is_owner
 		FROM cases c
 		LEFT JOIN case_collaborations cc ON cc.case_id = c.id AND cc.user_id = $1 AND cc.revoked_at IS NULL
@@ -60,8 +60,9 @@ func (a *API) listCases(w http.ResponseWriter, r *http.Request) {
 		var title, cause, businessType, stage, caseStatus, courtName string
 		var caseNumber, courtCaseNumber, category, proceeding string
 		var createdAt, updatedAt time.Time
+		var closedAt *time.Time
 		var owner bool
-		if err := rows.Scan(&id, &ownerID, &title, &cause, &businessType, &stage, &caseNumber, &courtCaseNumber, &category, &proceeding, &caseStatus, &courtName, &createdAt, &updatedAt, &owner); err != nil {
+		if err := rows.Scan(&id, &ownerID, &title, &cause, &businessType, &stage, &caseNumber, &courtCaseNumber, &category, &proceeding, &caseStatus, &courtName, &createdAt, &updatedAt, &closedAt, &owner); err != nil {
 			writeServerError(w, r, err)
 			return
 		}
@@ -70,7 +71,7 @@ func (a *API) listCases(w http.ResponseWriter, r *http.Request) {
 			"businessType": businessType, "stage": stage, "status": caseStatus,
 			"caseNumber": caseNumber, "courtCaseNumber": courtCaseNumber, "caseCategory": category, "proceedingType": proceeding,
 			"courtName": courtName, "createdAt": createdAt, "updatedAt": updatedAt,
-			"isOwner": owner,
+			"isOwner": owner, "closedAt": closedAt,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -183,11 +184,11 @@ func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
 	var ownerID uuid.UUID
 	var title, cause, businessType, stage, status, courtName, privateNotes string
 	var createdAt, updatedAt time.Time
-	var hearingAt *time.Time
+	var hearingAt, closedAt *time.Time
 	var clientID *uuid.UUID
 	var details []byte
 	err = a.DB.QueryRow(r.Context(), `SELECT c.owner_id,c.title,coalesce(c.cause,''),c.business_type,c.stage,c.status,
-		coalesce(c.court_name,''),coalesce(c.private_notes,''),c.created_at,c.updated_at,cl.id,c.hearing_at,
+		coalesce(c.court_name,''),coalesce(c.private_notes,''),c.created_at,c.updated_at,cl.id,c.hearing_at,c.closed_at,
 		jsonb_build_object(
 			'caseNumber',coalesce(c.case_number,''),'courtCaseNumber',coalesce(c.court_case_number,''),
 			'caseCategory',coalesce(c.case_category,''),'proceedingType',coalesce(c.proceeding_type,''),
@@ -203,7 +204,7 @@ func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
 		)
 		FROM cases c LEFT JOIN clients cl ON cl.id=c.client_id AND cl.owner_id=$2 AND cl.deleted_at IS NULL
 		WHERE c.id=$1 AND c.deleted_at IS NULL`, caseID, user.ID).
-		Scan(&ownerID, &title, &cause, &businessType, &stage, &status, &courtName, &privateNotes, &createdAt, &updatedAt, &clientID, &hearingAt, &details)
+		Scan(&ownerID, &title, &cause, &businessType, &stage, &status, &courtName, &privateNotes, &createdAt, &updatedAt, &clientID, &hearingAt, &closedAt, &details)
 	if err == pgx.ErrNoRows {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
 		return
@@ -212,7 +213,7 @@ func (a *API) getCase(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, r, err)
 		return
 	}
-	item = map[string]any{"id": caseID, "ownerId": ownerID, "title": title, "cause": cause, "businessType": businessType, "stage": stage, "status": status, "courtName": courtName, "createdAt": createdAt, "updatedAt": updatedAt, "hearingAt": nil}
+	item = map[string]any{"id": caseID, "ownerId": ownerID, "title": title, "cause": cause, "businessType": businessType, "stage": stage, "status": status, "courtName": courtName, "createdAt": createdAt, "updatedAt": updatedAt, "hearingAt": nil, "closedAt": closedAt}
 	if err := json.Unmarshal(details, &item); err != nil {
 		writeServerError(w, r, err)
 		return
@@ -374,6 +375,39 @@ func (a *API) closeCase(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id": caseID, "status": "closed"})
 }
 
+func (a *API) reopenCase(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	var stage string
+	err = a.DB.QueryRow(r.Context(), `
+		UPDATE cases SET status='active',closed_at=NULL,version=version+1,updated_at=now()
+		WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL AND status='closed'
+		  AND EXISTS(SELECT 1 FROM users WHERE id=$2 AND status='active')
+		RETURNING stage`, caseID, user.ID).Scan(&stage)
+	if err == pgx.ErrNoRows {
+		owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+		switch {
+		case err != nil:
+			writeServerError(w, r, err)
+		case !owner:
+			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		default:
+			writeError(w, r, http.StatusConflict, "CASE_NOT_CLOSED", "only a closed case can be reopened")
+		}
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(r.Context(), &user.ID, "reopen", "case", &caseID, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"id": caseID, "status": "active", "stage": stage, "closedAt": nil})
+}
+
 func (a *API) listCollaborators(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
 	if err != nil {
@@ -392,7 +426,8 @@ func (a *API) listCollaborators(w http.ResponseWriter, r *http.Request) {
 	items := []map[string]any{}
 	for rows.Next() {
 		var userID uuid.UUID
-		var email, name string
+		var email *string
+		var name string
 		var canDownload bool
 		var grantedAt time.Time
 		if err := rows.Scan(&userID, &email, &name, &canDownload, &grantedAt); err != nil {
@@ -421,15 +456,21 @@ func (a *API) addCollaborator(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Email                string `json:"email"`
-		CanDownloadDocuments bool   `json:"canDownloadDocuments"`
+		Identifier string `json:"identifier"`
+		accountIdentifiers
+		CanDownloadDocuments bool `json:"canDownloadDocuments"`
 	}
-	if err := decodeJSON(r, &input); err != nil || strings.TrimSpace(input.Email) == "" {
-		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "email is required")
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid collaborator request")
+		return
+	}
+	kind, value, ok := lookupIdentifier(input.Identifier, input.Email, input.Phone, input.Username)
+	if !ok {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "provide one valid account identifier")
 		return
 	}
 	var collaboratorID uuid.UUID
-	err = a.DB.QueryRow(r.Context(), `SELECT id FROM users WHERE lower(email)=lower($1) AND role='lawyer' AND status='active'`, strings.TrimSpace(input.Email)).Scan(&collaboratorID)
+	err = a.DB.QueryRow(r.Context(), `SELECT u.id FROM users u WHERE `+kind.predicate()+` AND u.role='lawyer' AND u.status='active'`, value).Scan(&collaboratorID)
 	if err == pgx.ErrNoRows {
 		writeError(w, r, http.StatusNotFound, "USER_NOT_FOUND", "active lawyer not found")
 		return

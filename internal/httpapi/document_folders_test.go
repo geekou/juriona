@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestDocumentFolders(t *testing.T) {
@@ -71,6 +72,43 @@ func TestDocumentFolders(t *testing.T) {
 	rows := callAPI(t, a, collaborator, "GET", root+"/documents", "", 200)["items"].([]any)
 	if len(rows) != 1 || rows[0].(map[string]any)["folderId"] != folderID {
 		t.Fatalf("unexpected folder contents: %v", rows)
+	}
+	first, err := time.Parse(time.RFC3339Nano, shared["uploadedAt"].(string))
+	if err != nil || result["uploadedAt"] != shared["uploadedAt"] || result["latestUploadedAt"] != shared["uploadedAt"] {
+		t.Fatalf("rename changed upload time: %v, %v", result, err)
+	}
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("file", "新版.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.WriteString(part, "新版"); err != nil {
+		t.Fatal(err)
+	}
+	if err = form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("POST", "/api/v1"+sharedPath+"/versions", &body)
+	request.Header.Set("Content-Type", form.FormDataContentType())
+	response := mobileAIRequest(t, a, collaborator, request, 201)
+	var version map[string]any
+	if err = json.Unmarshal(response.Body.Bytes(), &version); err != nil {
+		t.Fatal(err)
+	}
+	second, err := time.Parse(time.RFC3339Nano, version["uploadedAt"].(string))
+	if err != nil || !second.After(first) {
+		t.Fatal("version timestamp missing or unchanged", err)
+	}
+	detail := callAPI(t, a, owner, "GET", sharedPath, "", 200)
+	listedDoc := callAPI(t, a, collaborator, "GET", root+"/documents", "", 200)["items"].([]any)[0].(map[string]any)
+	for _, doc := range []map[string]any{detail, listedDoc} {
+		if doc["uploadedAt"] != shared["uploadedAt"] || doc["latestUploadedAt"] != version["uploadedAt"] {
+			t.Fatalf("inconsistent document times %v", doc)
+		}
+	}
+	if listedDoc["latestVersion"].(map[string]any)["uploadedAt"] != version["uploadedAt"] {
+		t.Fatal("inconsistent latest version time")
 	}
 	for _, doc := range []map[string]any{shared, private} {
 		if _, err := a.DB.Exec(context.Background(), `UPDATE document_versions SET scan_status='passed' WHERE id=$1`, doc["versionId"]); err != nil {

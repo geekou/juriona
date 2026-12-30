@@ -9,7 +9,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 ## 地址与认证
 
 - API 根路径：`http://localhost:9852/api/v1`（生产环境替换为实际域名；OpenAPI 的相对 server 也支持反向代理部署）。
-- 登录：`POST /auth/login`，返回不透明 `accessToken`、`refreshToken` 和过期时间。
+- 登录使用 `POST /auth/login`，例如 `{"identifier":"陈律师","password":"示例登录密码仅供演示"}`。登录框可输入邮箱、手机号或用户名。也可以单独传 `email`、`phone` 或 `username` 代替 `identifier`，一次只传一种。成功返回 `accessToken`、`refreshToken`、过期时间和 `user`。
 - 账号统一为 `role: "lawyer"`。登录、注册、刷新和 `/me` 响应中的 `isAdmin` 表示是否具备系统管理权限；客户端用 `isAdmin == true` 显示管理入口。旧版本客户端若仍检查 `role == "admin"`，升级后需要改用这一字段。
 - access token 建议保存到 `flutter_secure_storage`；refresh token 只保存到系统安全存储。
 - access token 失效时只允许一个请求执行 `POST /auth/refresh`，其余请求等待轮换结果。刷新失败时清除本地会话并回到登录页。
@@ -17,14 +17,29 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 - 需要认证的请求使用 `Authorization: Bearer <accessToken>`；不要把 token 放到 URL、日志或错误上报内容中。
 - 建议所有请求携带客户端生成的 `X-Request-ID`，值应为 1–128 字节且不含 ASCII 控制字符。缺失或无效时服务端生成 UUID，以响应头为准。
 
+## 邀请与注册
+
+1. 管理员调用 `POST /admin/invitations`，请求体留空或发送 `{}`。响应为 `201`，包含 `id`、`token` 和 `expiresAt`。只在创建成功时展示一次邀请码 `token`，可复制后私下交给受邀人。发送邮箱字段会返回 `400`。
+2. 注册页提交 `POST /auth/register`，必填 `invitationToken`、`displayName`（昵称）和 `password`（至少 10 个字符）。另填 `email`、`phone`、`username` 中的一项或多项。以下是仅使用手机号注册的示例。
+
+   ```json
+   {"invitationToken":"管理员提供的码","displayName":"陈律师","phone":"13800138000","password":"示例登录密码仅供演示"}
+   ```
+
+3. 成功返回 `201` 和登录令牌。邀请码过期或已用返回 `400 INVITATION_INVALID`。升级前签发的限邮箱邀请码仍需填写原邮箱，否则返回 `400 INVITATION_EMAIL_MISMATCH`。注册失败不会消耗邀请码。
+4. 手机号支持中国大陆 11 位号码和带 `+` 的国际号码。大陆号码统一返回 `+86` 前缀，其他地区使用 `+` 加 7–15 位数字。用户名为 2–32 个字符，可用中文、字母、数字、组合标记、下划线和短横线，至少含一个汉字或其他字母。邮箱和用户名忽略大小写判重。手机号和邮箱只做格式校验，不发送验证码。
+5. 账号信息中的 `email`、`phone` 和 `username` 均为可选字符串。客户端将缺失或 `null` 视为未设置，至少有一个已设置。管理员用户列表也提供这三个字段。重复账号返回 `409 EMAIL_ALREADY_EXISTS`、`PHONE_ALREADY_EXISTS` 或 `USERNAME_ALREADY_EXISTS`。
+
 ## 个人设置
 
-以下路径相对于 `/api/v1`，都需要当前账号的 Bearer token。通过 HTTPS 提交凭据，关闭请求体日志。邀请注册流程保持不变。
+以下路径相对于 `/api/v1`，都需要当前账号的 Bearer token。通过 HTTPS 提交凭据，关闭请求体日志。
 
 - 昵称：`PATCH /me` 提交 `{"displayName":"新昵称"}`。登录、注册、刷新令牌响应中的 `user` 和 `GET/PATCH /me` 返回的用户对象均包含 `hasAvatar`。
 - 更换登录邮箱：`PUT /me/email` 提交 `{"email":"new@example.org","currentPassword":"当前密码"}`。请让用户核对新地址，最长 254 字节。当前仅验证密码与邮箱格式，未验证新邮箱的收件权。`400 EMAIL_UNCHANGED` 表示地址未变，`400 INVALID_MAIL_ADDRESS` 表示格式错误，`409 EMAIL_ALREADY_EXISTS` 表示地址已占用。此操作不改变 `/me/mail-profile` 的收发信邮箱。
+- 新增或更换手机号用 `PUT /me/phone`，提交 `{"phone":"13900139000","currentPassword":"当前密码"}`。格式不符返回 `400 INVALID_PHONE`，号码未变返回 `400 PHONE_UNCHANGED`。
+- 新增或修改用户名用 `PUT /me/username`，提交 `{"username":"chen_law","currentPassword":"当前密码"}`。格式不符返回 `400 INVALID_USERNAME`，未变返回 `400 USERNAME_UNCHANGED`。用户名用于登录，昵称用于展示。
 - 修改密码：`PUT /me/password` 提交 `{"currentPassword":"当前密码","newPassword":"用户输入的新密码"}`。新密码至少 10 个字符，不能全为空白或与旧密码相同，否则返回 `400 INVALID_PASSWORD`。
-- 这两项敏感操作返回 `403 INVALID_CURRENT_PASSWORD` 时提示重新输入当前密码。成功均返回 `204`（空响应体），所有设备的 access token 和 refresh token 立即失效。清除本地令牌并返回登录页，使用更新后的凭据重新登录。
+- 修改邮箱、手机号、用户名或密码返回 `403 INVALID_CURRENT_PASSWORD` 时提示重新输入当前密码。成功均返回 `204`（空响应体），所有设备的 access token 和 refresh token 立即失效。清除本地令牌并返回登录页，使用更新后的凭据重新登录。
 - 头像：使用 `PUT /me/avatar` 提交 `multipart/form-data`，只传文件字段 `file`；首次上传与替换共用同一接口。可用 Dio `FormData.fromMap({'file': await MultipartFile.fromFile(path)})`。支持 JPEG、PNG，宽高各不超过 2048 像素，原图和重新编码结果各不超过 2 MiB。`413 FILE_TOO_LARGE` 提示压缩，`415 INVALID_AVATAR` 提示重新选择图片。失败保留原头像。
 - 上传成功返回 `204`，重新请求 `GET /me/avatar`，以 `ResponseType.bytes` 读取图片并用 `Image.memory` 显示。头像仅本人可见，避免跨账号缓存。`hasAvatar=false` 或 `404 AVATAR_NOT_FOUND` 时显示默认头像。`DELETE /me/avatar` 清除头像，返回 `204`。
 
@@ -65,7 +80,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 - 时间点：RFC 3339，例如 `2026-12-19T10:00:00Z`。
 - 日期：`YYYY-MM-DD`。
-- 金额接口使用字符串金额和货币，不用 Dart `double` 做金额计算。
+- 金额使用十进制字符串，避免使用 Dart `double` 做金额计算。
 - 网络超时后的写操作先查询原资源状态；当前 API 不会把 `Idempotency-Key` 作为业务幂等保证，客户端不要因为超时直接重复创建。
 
 ## 资源接口速查
@@ -75,10 +90,10 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 模块 | 接口 |
 | --- | --- |
 | 认证与账号 | `POST /auth/login`、`POST /auth/refresh`、`POST /auth/register`、`POST /auth/logout`、`GET/PATCH /me` |
-| 个人设置 | `PUT /me/email`、`PUT /me/password`、`GET/PUT/DELETE /me/avatar` |
+| 个人设置 | `PUT /me/email`、`PUT /me/phone`、`PUT /me/username`、`PUT /me/password`、`GET/PUT/DELETE /me/avatar` |
 | 工作台 | `GET /dashboard`、`GET /search` |
 | 常用导航 | `GET/POST /me/navigation`、`PATCH/DELETE /me/navigation/{linkID}`、`PATCH /me/navigation/{linkID}/preferences`、`PUT /me/navigation/order` |
-| 案件 | `GET/POST /cases`、`GET /cases/options`、`GET/PATCH /cases/{caseID}`、`POST /cases/{caseID}/close`、`GET /cases/{caseID}/print` |
+| 案件 | `GET/POST /cases`、`GET /cases/options`、`GET/PATCH /cases/{caseID}`、`POST /cases/{caseID}/close`、`POST /cases/{caseID}/reopen`、`GET /cases/{caseID}/print` |
 | 案件数量统计 | `GET /cases/statistics`、`GET /cases/statistics?year=2026` |
 | 事项与当事人 | `GET/POST /cases/{caseID}/matters`、`PATCH /cases/{caseID}/matters/{matterID}`、`GET/POST /cases/{caseID}/parties`、`PATCH /cases/{caseID}/parties/{partyID}` |
 | 协作 | `GET/POST /cases/{caseID}/collaborators`、`DELETE /cases/{caseID}/collaborators/{userID}` |
@@ -91,7 +106,6 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | AI 配置与记忆 | `GET/PUT /me/ai-profile`、`GET/POST /me/ai-memories`、`DELETE /me/ai-memories/{memoryID}` |
 | 邮箱 | `GET/PUT/DELETE /me/mail-profile`、`GET /mail/messages`、`GET /mail/messages/{sequence}`、`POST /mail/messages/send` |
 | 邮件草稿 | `GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent` |
-| 冲突检查 | `POST /conflict-checks` |
 | 财务 | `GET/POST /financial-entries`、`PATCH /financial-entries/{entryID}`、`GET /finance/summary` |
 | 法规 | `GET /laws`、`GET /laws/{lawID}`、`POST /laws/{lawID}/download`、`GET /laws/{lawID}/content`、`GET/POST /cases/{caseID}/law-links`；管理员：`POST /admin/laws/sync`、`POST /admin/laws/sync/batch`、`GET /admin/laws/sync/status` |
 | 资讯与模板 | `GET /news`、`GET /templates`、`GET /templates/{templateID}` |
@@ -106,8 +120,9 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 管理员：密钥 | `GET /admin/security/key`、`POST /admin/security/key/rotate` |
 
 - `GET /search`、`GET /laws`、`GET /templates` 支持 `q`；`GET /cases` 支持 `q` 和 `status`。`GET /news` 可按 `date`（YYYY-MM-DD）筛选。
-- 更新案件、客户时可只提交变化的字段，例如 `PATCH /cases/{caseID}` 发送 `{"stage":"intake"}`。省略字段保留原值；案件标题和客户名称不能改成空白。注册、邀请及填写客户邮箱时使用单个邮箱地址。
-- `POST /conflict-checks` 提交 `names` 数组和可选的 `caseId`。清理空白和重复项后，至少保留一个姓名。
+- 更新案件、客户时可只提交变化的字段，例如 `PATCH /cases/{caseID}` 发送 `{"stage":"intake"}`。省略字段保留原值；案件标题和客户名称不能改成空白。填写账号或客户邮箱时使用单个邮箱地址。
+- 案件所有者调用 `POST /cases/{caseID}/close` 结案，调用 `POST /cases/{caseID}/reopen` 重新办理，两者均无需请求体。重新办理后 `status` 恢复为 `active`，`closedAt` 清空，`stage` 保留原值。列表和详情都返回 `closedAt`。仅在本人拥有且 `status == "closed"` 时展示重新办理按钮。非所有者返回 `404`，状态不符返回 `409 CASE_NOT_CLOSED`，成功后刷新案件和工作台。
+- 授权协作者时，`POST /cases/{caseID}/collaborators` 可发送 `{"identifier":"陈律师","canDownloadDocuments":false}`。支持与登录相同的账号字段。协作者列表中的邮箱可为空，不返回手机号。
 - 日程使用 `startsAt`、`endsAt` 和 `dueDate`，待办使用 `dueAt`。更新日程时也会结合原有时间校验，结束早于开始返回 `400 INVALID_TIME_RANGE`。
 - 计算器 `kind` 为 `litigation_fee`、`preservation_fee` 时提交 `amount`；`delay_interest` 提交 `principal`、`startDate`、`endDate`。
 
@@ -214,7 +229,8 @@ API 和 Worker 默认启用法规目录同步和原版下载。使用前需应�
 
 案件文档使用 `multipart/form-data`：字段包括 `file`、`title`、`visibility` 和 `downloadAllowed`。
 
-- 首次上传返回 `id`，新增版本返回 `documentId`。两者还返回 `versionId`、`size`、`sha256`、`scanStatus: pending` 和 `scanJobId`。用 `scanJobId` 查询 `GET /jobs/{jobID}`，再刷新案件文档列表，检查 `latestVersion.scanStatus`。
+- 首次上传返回 `id`，新增版本返回 `documentId`。两者还返回本次上传时间 `uploadedAt`、`versionId`、`size`、`sha256`、`scanStatus: pending` 和 `scanJobId`。用 `scanJobId` 查询 `GET /jobs/{jobID}`，再刷新案件文档列表，检查 `latestVersion.scanStatus`。
+- 案件材料列表和详情中，`uploadedAt` 为首次上传时间，`latestUploadedAt` 为最近一次上传时间。列表中的 `latestVersion.uploadedAt` 与 `latestVersion.createdAt` 表示同一时间。时间格式为 RFC 3339 UTC，显示前用 `DateTime.parse(value).toLocal()` 转换。改名不会改变上传时间，`updatedAt` 只表示资料更新时间。
 - 下载必须请求 `/documents/{documentID}/content`，不要把 URL 长期缓存。
 - 服务端每次检查当前案件授权；响应 `Cache-Control: no-store`。
 - 文件扫描未通过前，客户端不应提供预览或下载入口。
@@ -262,9 +278,10 @@ API 和 Worker 默认启用法规目录同步和原版下载。使用前需应�
 
 ### 财务流水
 
-- `POST /financial-entries` 登记收入或支出，`PATCH /financial-entries/{entryID}` 更正已有记录。发生日期使用 `occurredOn`（`YYYY-MM-DD`），金额使用字符串。
-- `GET /financial-entries?from=2026-12-01&to=2026-12-31` 可按发生日期筛选流水；开始和结束日期都计入，可只传一端。列表按日期倒序，最多 500 条。可加 `currency=CNY` 只看指定币种。
-- `GET /finance/summary?from=2026-12-01&to=2026-12-31` 返回区间内的收入 `income`、支出 `expense` 和净收支 `balance`（收入减支出）。两端日期都计入；省略时默认从 UTC 当前日期往前一个月到今天。默认统计人民币，可传 `currency` 统计其他币种。起始日期晚于结束日期返回 `400 INVALID_DATE_RANGE`。
+- `POST /financial-entries` 登记收入或支出，`PATCH /financial-entries/{entryID}` 更正已有记录。发生日期使用 `occurredOn`（`YYYY-MM-DD`），金额使用最多两位小数的字符串，例如 `{"entryType":"income","amount":"120.50","occurredOn":"2026-12-01"}`。不再提交 `currency` 字段，否则返回 `400`。
+- `GET /financial-entries?from=2026-12-01&to=2026-12-31` 可按发生日期筛选流水；开始和结束日期都计入，可只传一端。列表按日期倒序，最多 500 条。不再提供币种筛选。
+- `GET /finance/summary?from=2026-12-01&to=2026-12-31` 返回区间内的收入 `income`、支出 `expense` 和净收支 `balance`（收入减支出）。两端日期都计入；省略时默认从 UTC 当前日期往前一个月到今天。汇总延续原人民币口径，历史外币流水保留原值，不自动折算。若 `excludedLegacyEntryCount` 大于零，请提示该区间有多少条历史流水未计入汇总。起始日期晚于结束日期返回 `400 INVALID_DATE_RANGE`。
+- 财务导出使用 `POST /exports`，例如 `{"exportType":"financial_entries","filters":{"from":"2026-12-01","to":"2026-12-31"}}`。任务完成后通过 `GET /exports/{exportID}/content` 下载。新生成的 CSV 列为 `id,case_id,entry_type,amount,occurred_on,category,description`。列表与导出保留历史流水的原始金额，含未计入汇总的记录。升级前已生成的文件保持原样。
 
 ### 密钥管理
 
