@@ -46,6 +46,20 @@ func (a *API) workerLoop(ctx context.Context) {
 				a.Logger.Error("claim background job", "error", err)
 			}
 		case <-cleanupTicker.C:
+			if _, err := a.DB.Exec(ctx, `DELETE FROM signup_email_verifications WHERE email IN (
+				SELECT email FROM signup_email_verifications
+				WHERE expires_at < now()-interval '1 day' OR consumed_at < now()-interval '1 day'
+				ORDER BY updated_at LIMIT 500
+			)`); err != nil {
+				a.Logger.Error("cleanup expired signup email verifications", "error", err)
+			}
+			if _, err := a.DB.Exec(ctx, `DELETE FROM signup_email_invitation_limits WHERE last_sent_at<now()-interval '1 day'`); err != nil {
+				a.Logger.Error("cleanup signup invitation rate limits", "error", err)
+			}
+			if _, err := a.DB.Exec(ctx, `DELETE FROM password_reset_email_verifications
+				WHERE updated_at<now()-interval '1 day' OR expires_at<now()-interval '1 day'`); err != nil {
+				a.Logger.Error("cleanup password reset verifications", "error", err)
+			}
 			if _, err := a.DB.Exec(ctx, `DELETE FROM ai_temporary_attachments WHERE expires_at<=now()`); err != nil {
 				a.Logger.Error("cleanup temporary AI attachments", "error", err)
 			}

@@ -49,6 +49,7 @@ func (a *API) listEvents(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.DB.Query(r.Context(), `
 		SELECT e.id,e.owner_id,e.case_id,e.title,coalesce(e.description,''),e.starts_at,e.ends_at,e.due_date,e.visibility,e.status,e.created_at,e.updated_at
 		FROM calendar_events e LEFT JOIN case_collaborations cc ON cc.case_id=e.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL
+		AND EXISTS(SELECT 1 FROM cases active_case WHERE active_case.id=e.case_id AND active_case.deleted_at IS NULL)
 		WHERE (e.owner_id=$1 AND (e.case_id IS NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=e.case_id AND c.deleted_at IS NULL))) OR (e.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=e.case_id AND c.owner_id=$1 AND c.deleted_at IS NULL))) ORDER BY coalesce(e.due_date, e.starts_at::date), e.starts_at LIMIT 200`, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
@@ -214,9 +215,48 @@ func (a *API) updateEvent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id": eventID})
 }
 
+func (a *API) deleteEvent(w http.ResponseWriter, r *http.Request) {
+	eventID, err := uuid.Parse(chi.URLParam(r, "eventID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid event id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	result, err := a.DB.Exec(r.Context(), `DELETE FROM calendar_events e WHERE e.id=$1
+		AND EXISTS (SELECT 1 FROM users WHERE id=$2 AND status='active')
+		AND (
+			(e.owner_id=$2 AND (e.case_id IS NULL OR EXISTS (
+				SELECT 1 FROM cases c
+				WHERE c.id=e.case_id AND c.deleted_at IS NULL
+				AND ((c.owner_id=$2 AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.status='active')) OR EXISTS (
+					SELECT 1 FROM case_collaborations cc JOIN users u ON u.id=cc.user_id AND u.status='active'
+					WHERE cc.case_id=c.id AND cc.user_id=$2 AND cc.revoked_at IS NULL
+				))
+			)))
+			OR (e.visibility='collaborative' AND e.case_id IS NOT NULL AND EXISTS (
+				SELECT 1 FROM cases c
+				WHERE c.id=e.case_id AND c.deleted_at IS NULL
+				AND ((c.owner_id=$2 AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.status='active')) OR EXISTS (
+					SELECT 1 FROM case_collaborations cc JOIN users u ON u.id=cc.user_id AND u.status='active'
+					WHERE cc.case_id=c.id AND cc.user_id=$2 AND cc.revoked_at IS NULL
+				))
+			))
+		)`, eventID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "event not found")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "delete", "calendar_event", &eventID, nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	rows, err := a.DB.Query(r.Context(), `SELECT t.id,t.owner_id,t.case_id,t.title,coalesce(t.description,''),t.due_at,t.visibility,t.status,t.created_at,t.updated_at FROM tasks t LEFT JOIN case_collaborations cc ON cc.case_id=t.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL WHERE (t.owner_id=$1 AND (t.case_id IS NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=t.case_id AND c.deleted_at IS NULL))) OR (t.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=t.case_id AND c.owner_id=$1 AND c.deleted_at IS NULL))) ORDER BY t.due_at NULLS LAST,t.created_at DESC LIMIT 200`, user.ID)
+	rows, err := a.DB.Query(r.Context(), `SELECT t.id,t.owner_id,t.case_id,t.title,coalesce(t.description,''),t.due_at,t.visibility,t.status,t.created_at,t.updated_at FROM tasks t LEFT JOIN case_collaborations cc ON cc.case_id=t.case_id AND cc.user_id=$1 AND cc.revoked_at IS NULL AND EXISTS(SELECT 1 FROM cases active_case WHERE active_case.id=t.case_id AND active_case.deleted_at IS NULL) WHERE (t.owner_id=$1 AND (t.case_id IS NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=t.case_id AND c.deleted_at IS NULL))) OR (t.visibility='collaborative' AND (cc.user_id IS NOT NULL OR EXISTS(SELECT 1 FROM cases c WHERE c.id=t.case_id AND c.owner_id=$1 AND c.deleted_at IS NULL))) ORDER BY t.due_at NULLS LAST,t.created_at DESC LIMIT 200`, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -342,6 +382,45 @@ func (a *API) updateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit(r.Context(), &user.ID, "update", "task", &taskID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"id": taskID})
+}
+
+func (a *API) deleteTask(w http.ResponseWriter, r *http.Request) {
+	taskID, err := uuid.Parse(chi.URLParam(r, "taskID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid task id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	result, err := a.DB.Exec(r.Context(), `DELETE FROM tasks t WHERE t.id=$1
+		AND EXISTS (SELECT 1 FROM users WHERE id=$2 AND status='active')
+		AND (
+			(t.owner_id=$2 AND (t.case_id IS NULL OR EXISTS (
+				SELECT 1 FROM cases c
+				WHERE c.id=t.case_id AND c.deleted_at IS NULL
+				AND ((c.owner_id=$2 AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.status='active')) OR EXISTS (
+					SELECT 1 FROM case_collaborations cc JOIN users u ON u.id=cc.user_id AND u.status='active'
+					WHERE cc.case_id=c.id AND cc.user_id=$2 AND cc.revoked_at IS NULL
+				))
+			)))
+			OR (t.visibility='collaborative' AND t.case_id IS NOT NULL AND EXISTS (
+				SELECT 1 FROM cases c
+				WHERE c.id=t.case_id AND c.deleted_at IS NULL
+				AND ((c.owner_id=$2 AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.status='active')) OR EXISTS (
+					SELECT 1 FROM case_collaborations cc JOIN users u ON u.id=cc.user_id AND u.status='active'
+					WHERE cc.case_id=c.id AND cc.user_id=$2 AND cc.revoked_at IS NULL
+				))
+			))
+		)`, taskID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "task not found")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "delete", "task", &taskID, nil)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func parseDate(value string) (*time.Time, error) {

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -39,6 +42,7 @@ func TestIdentifierLookup(t *testing.T) {
 
 func TestInvitationAndAccountIdentifiers(t *testing.T) {
 	a := testAPI(t)
+	emailCode := configureTestSpug(a)
 	admin := testUser(t, a, "admin")
 	other := testUser(t, a, "lawyer")
 	const password = "current-pass"
@@ -53,6 +57,18 @@ func TestInvitationAndAccountIdentifiers(t *testing.T) {
 	register := func(token, fields string, status int) tokenResponse {
 		t.Helper()
 		body := fmt.Sprintf(`{"invitationToken":%q,"displayName":"律师","password":%q,%s}`, token, password, fields)
+		var input map[string]any
+		if err := json.Unmarshal([]byte(body), &input); err != nil {
+			t.Fatal(err)
+		}
+		if email, ok := input["email"].(string); ok && email != "" {
+			input["emailVerificationCode"] = emailCode(t, token, email)
+			encoded, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = string(encoded)
+		}
 		w := accountRequest(t, a, "", "POST", "/auth/register", body, status)
 		var response tokenResponse
 		if status == 201 {
@@ -78,18 +94,21 @@ func TestInvitationAndAccountIdentifiers(t *testing.T) {
 	callAPI(t, a, admin, "POST", "/admin/invitations", `{"email":"test@example.org"}`, 400)
 	code := invite("")
 	register(code, `"phone":"123"`, 400)
-	register(code, `"username":"13800138000"`, 400)
+	register(code, `"email":"","username":"13800138000"`, 400)
 	register(code, `"email":""`, 400)
-	phone := register(code, `"phone":"13800138000"`, 201)
-	if phone.User.Email != "" || phone.User.Phone != "+8613800138000" {
+	register(code, `"phone":"13800138000"`, 400)
+	phone := register(code, `"email":"phone@example.org","phone":"13800138000"`, 201)
+	if phone.User.Email != "phone@example.org" || phone.User.Phone != "+8613800138000" {
 		t.Fatalf("unexpected account %v", phone.User)
 	}
-	register(code, `"username":"unused"`, 400)
+	register(code, `"email":"","username":"unused"`, 400)
 	code = invite("{}")
-	register(code, `"phone":"+8613800138000"`, 409)
-	name := register(code, `"username":"Legal_陈"`, 201)
+	register(code, `"email":"dupe-phone@example.org","phone":"+8613800138000"`, 409)
 	code = invite("{}")
-	register(code, `"username":"legal_陈"`, 409)
+	name := register(code, `"email":"name@example.org","username":"Legal_陈"`, 201)
+	code = invite("{}")
+	register(code, `"email":"duplicate-name@example.org","username":"legal_陈"`, 409)
+	code = invite("{}")
 	email := register(code, `"email":"test@example.org"`, 201)
 	for _, test := range []struct {
 		field, value string
@@ -113,7 +132,7 @@ func TestInvitationAndAccountIdentifiers(t *testing.T) {
 		t.Fatal("phone missing from refresh response")
 	}
 	me := callAPI(t, a, phone.User, "PATCH", "/me", `{"displayName":"新昵称"}`, 200)
-	if me["displayName"] != "新昵称" || me["phone"] != phone.User.Phone || me["email"] != nil {
+	if me["displayName"] != "新昵称" || me["phone"] != phone.User.Phone || me["email"] != phone.User.Email {
 		t.Fatalf("wrong profile %v", me)
 	}
 	users := callAPI(t, a, admin, "GET", "/admin/users", "", 200)["items"].([]any)
@@ -155,7 +174,7 @@ func TestInvitationAndAccountIdentifiers(t *testing.T) {
 	phone = login("identifier", "renamed", password, 200)
 	accountRequest(t, a, phone.AccessToken, "PUT", "/me/password", `{"currentPassword":"current-pass","newPassword":"updated-pass"}`, 204)
 	phone = login("identifier", "13900139000", "updated-pass", 200)
-	if phone.User.Username != "renamed" || phone.User.Email != "" {
+	if phone.User.Username != "renamed" || phone.User.Email != "phone@example.org" {
 		t.Fatal("changing password corrupted account identifiers")
 	}
 	change(phone, "email", "another@example.org", "updated-pass", 204)
@@ -167,6 +186,7 @@ func TestInvitationAndAccountIdentifiers(t *testing.T) {
 
 func TestUpgradeAccountIdentifiers(t *testing.T) {
 	a := testAPI(t)
+	emailCode := configureTestSpug(a)
 	ctx := context.Background()
 	db := stdlib.OpenDBFromPool(a.DB)
 	defer db.Close()
@@ -191,5 +211,159 @@ func TestUpgradeAccountIdentifiers(t *testing.T) {
 	}
 	accountRequest(t, a, "", "POST", "/auth/login", `{"email":"`+admin.Email+`","password":"old-password"}`, 200)
 	accountRequest(t, a, "", "POST", "/auth/register", `{"invitationToken":"old-code","displayName":"律师","username":"other_user","password":"current-pass"}`, 400)
-	accountRequest(t, a, "", "POST", "/auth/register", `{"invitationToken":"old-code","displayName":"律师","email":"LEGACY@example.org","phone":"+14155550123","username":"legacy_user","password":"current-pass"}`, 201)
+	code := emailCode(t, "old-code", "LEGACY@example.org")
+	body := fmt.Sprintf(`{"invitationToken":"old-code","displayName":"律师","email":"LEGACY@example.org","phone":"+14155550123","username":"legacy_user","password":"current-pass","emailVerificationCode":%q}`, code)
+	accountRequest(t, a, "", "POST", "/auth/register", body, 201)
+}
+
+func TestSignupEmailVerification(t *testing.T) {
+	a := testAPI(t)
+	if response := verificationRequest(t, a, "POST", "/auth/email-verifications", `{"invitationToken":"bad","email":"verify@example.org"}`, 503); response["code"] != "EMAIL_VERIFICATION_UNAVAILABLE" {
+		t.Fatalf("expected missing Spug configuration error: %v", response)
+	}
+	emailCode := configureTestSpug(a)
+	admin := testUser(t, a, "admin")
+	invitation := callAPI(t, a, admin, "POST", "/admin/invitations", "", 201)["token"].(string)
+	request := fmt.Sprintf(`{"invitationToken":%q,"email":"verify@example.org"}`, invitation)
+	response := verificationRequest(t, a, "POST", "/auth/email-verifications", request, 202)
+	if response["requestId"] != "test-request" || response["expiresAt"] == nil || response["resendAfter"] == nil {
+		t.Fatalf("unexpected verification response: %v", response)
+	}
+	verificationRequest(t, a, "POST", "/auth/email-verifications", request, 429)
+	verificationRequest(t, a, "POST", "/auth/email-verifications", fmt.Sprintf(`{"invitationToken":%q,"email":"another@example.org"}`, invitation), 429)
+
+	otherInvitation := callAPI(t, a, admin, "POST", "/admin/invitations", "", 201)["token"].(string)
+	code := emailCode(t, otherInvitation, "other@example.org")
+	wrong := "000000"
+	if code == wrong {
+		wrong = "000001"
+	}
+	if wrong == code {
+		wrong = "000002"
+	}
+	invalid := fmt.Sprintf(`{"invitationToken":%q,"email":"other@example.org","emailVerificationCode":%q,"displayName":"验证测试","password":"current-pass"}`, otherInvitation, wrong)
+	accountRequest(t, a, "", "POST", "/auth/register", invalid, 400)
+	valid := fmt.Sprintf(`{"invitationToken":%q,"email":"other@example.org","emailVerificationCode":%q,"displayName":"验证测试","password":"current-pass"}`, otherInvitation, code)
+	accountRequest(t, a, "", "POST", "/auth/register", valid, 201)
+	accountRequest(t, a, "", "POST", "/auth/login", `{"email":"other@example.org","password":"current-pass"}`, 200)
+
+	limitedInvitation := callAPI(t, a, admin, "POST", "/admin/invitations", "", 201)["token"].(string)
+	limitedCode := emailCode(t, limitedInvitation, "limited@example.org")
+	wrong = "000000"
+	if limitedCode == wrong {
+		wrong = "000001"
+	}
+	if wrong == limitedCode {
+		wrong = "000002"
+	}
+	for range signupCodeMaxTries {
+		invalid = fmt.Sprintf(`{"invitationToken":%q,"email":"limited@example.org","emailVerificationCode":%q,"displayName":"验证测试","password":"current-pass"}`, limitedInvitation, wrong)
+		accountRequest(t, a, "", "POST", "/auth/register", invalid, 400)
+	}
+	valid = fmt.Sprintf(`{"invitationToken":%q,"email":"limited@example.org","emailVerificationCode":%q,"displayName":"验证测试","password":"current-pass"}`, limitedInvitation, limitedCode)
+	accountRequest(t, a, "", "POST", "/auth/register", valid, 400)
+}
+
+func TestPasswordResetByEmail(t *testing.T) {
+	a := testAPI(t)
+	emailCode := configureTestSpug(a)
+	user := testUser(t, a, "lawyer")
+	hash, ok := security.HashPassword("old-password")
+	if !ok {
+		t.Fatal("could not hash password")
+	}
+	if _, err := a.DB.Exec(context.Background(), `UPDATE users SET email='reset@example.org',password_hash=$1 WHERE id=$2`, hash, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	session, err := a.createSession(httptest.NewRequest("POST", "/", nil), user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verificationRequest(t, a, "POST", "/auth/password-resets", `{"email":"missing@example.org"}`, 202)
+	code := emailCode(t, "", "reset@example.org")
+	resetResponse := verificationRequest(t, a, "POST", "/auth/password-resets", `{"email":"reset@example.org"}`, 202)
+	if resetResponse["status"] != "accepted" {
+		t.Fatalf("password reset response exposed details: %v", resetResponse)
+	}
+	if session.AccessToken == "" {
+		t.Fatal("missing test session")
+	}
+	wrong := "000000"
+	if code == wrong {
+		wrong = "000001"
+	}
+	if wrong == code {
+		wrong = "000002"
+	}
+	verificationRequest(t, a, "POST", "/auth/password-resets/confirm", fmt.Sprintf(`{"email":"reset@example.org","emailVerificationCode":%q,"newPassword":"new-password"}`, wrong), 400)
+	verificationRequest(t, a, "POST", "/auth/password-resets/confirm", fmt.Sprintf(`{"email":"reset@example.org","emailVerificationCode":%q,"newPassword":"new-password"}`, code), 200)
+	verificationRequest(t, a, "POST", "/auth/password-resets/confirm", fmt.Sprintf(`{"email":"reset@example.org","emailVerificationCode":%q,"newPassword":"another-password"}`, code), 400)
+	accountRequest(t, a, session.AccessToken, "GET", "/me", "", 401)
+	accountRequest(t, a, "", "POST", "/auth/login", `{"email":"reset@example.org","password":"new-password"}`, 200)
+
+	limitedUser := testUser(t, a, "lawyer")
+	if _, err := a.DB.Exec(context.Background(), `UPDATE users SET email='reset-limit@example.org' WHERE id=$1`, limitedUser.ID); err != nil {
+		t.Fatal(err)
+	}
+	limitedCode := emailCode(t, "", "reset-limit@example.org")
+	wrong = "000000"
+	if limitedCode == wrong {
+		wrong = "000001"
+	}
+	if wrong == limitedCode {
+		wrong = "000002"
+	}
+	for range signupCodeMaxTries {
+		verificationRequest(t, a, "POST", "/auth/password-resets/confirm", fmt.Sprintf(`{"email":"reset-limit@example.org","emailVerificationCode":%q,"newPassword":"new-password"}`, wrong), 400)
+	}
+	verificationRequest(t, a, "POST", "/auth/password-resets/confirm", fmt.Sprintf(`{"email":"reset-limit@example.org","emailVerificationCode":%q,"newPassword":"new-password"}`, limitedCode), 400)
+}
+
+func configureTestSpug(a *API) func(*testing.T, string, string) string {
+	a.Config.SpugMailTemplateCode = "test-template"
+	lastCode := ""
+	a.verificationTransport = verificationRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "push.spug.cc" || r.URL.Path != "/mail/test-template" {
+			return nil, fmt.Errorf("unexpected Spug endpoint %s", r.URL.String())
+		}
+		var payload map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload["to"] == "" || (payload["scene"] != "注册验证" && payload["scene"] != "密码重置") || len(payload["code"]) != 6 || payload["minute"] != "10" {
+			return nil, fmt.Errorf("unexpected Spug verification payload")
+		}
+		lastCode = payload["code"]
+		body := `{"code":200,"msg":"请求成功","request_id":"test-request"}`
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	return func(t *testing.T, invitation, email string) string {
+		t.Helper()
+		lastCode = ""
+		if invitation == "" {
+			verificationRequest(t, a, "POST", "/auth/password-resets", fmt.Sprintf(`{"email":%q}`, email), 202)
+		} else {
+			request := fmt.Sprintf(`{"invitationToken":%q,"email":%q}`, invitation, email)
+			verificationRequest(t, a, "POST", "/auth/email-verifications", request, 202)
+		}
+		if lastCode == "" {
+			t.Fatal("Spug mock did not observe verification code request")
+		}
+		return lastCode
+	}
+}
+
+func verificationRequest(t *testing.T, a *API, method, path, body string, want int) map[string]any {
+	t.Helper()
+	r := httptest.NewRequest(method, "/api/v1"+path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	a.Routes().ServeHTTP(w, r)
+	if w.Code != want {
+		t.Fatalf("%s %s got %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+	}
+	var value map[string]any
+	if w.Body.Len() > 0 {
+		if err := json.Unmarshal(w.Body.Bytes(), &value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return value
 }

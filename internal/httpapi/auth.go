@@ -25,8 +25,9 @@ type loginRequest struct {
 type registerRequest struct {
 	InvitationToken string `json:"invitationToken"`
 	accountIdentifiers
-	DisplayName string `json:"displayName"`
-	Password    string `json:"password"`
+	EmailVerificationCode string `json:"emailVerificationCode"`
+	DisplayName           string `json:"displayName"`
+	Password              string `json:"password"`
 }
 
 type tokenResponse struct {
@@ -190,9 +191,8 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 	request.Email = strings.TrimSpace(request.Email)
 	request.Phone = strings.TrimSpace(request.Phone)
 	request.Username = strings.TrimSpace(request.Username)
-	if request.InvitationToken == "" || request.DisplayName == "" || request.Password == "" ||
-		(request.Email == "" && request.Phone == "" && request.Username == "") {
-		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invitationToken, displayName, password and at least one account identifier are required")
+	if request.InvitationToken == "" || request.DisplayName == "" || request.Password == "" || request.Email == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invitationToken, email, displayName and password are required")
 		return
 	}
 	if request.Email != "" {
@@ -200,6 +200,13 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusBadRequest, "INVALID_MAIL_ADDRESS", "provide a single email address up to 254 bytes")
 			return
 		}
+		if len(request.EmailVerificationCode) != 6 || !allDigits(request.EmailVerificationCode) {
+			writeError(w, r, http.StatusBadRequest, "EMAIL_VERIFICATION_REQUIRED", "a six-digit email verification code is required")
+			return
+		}
+	} else if request.EmailVerificationCode != "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "emailVerificationCode requires an email")
+		return
 	}
 	if request.Phone != "" {
 		var ok bool
@@ -230,8 +237,27 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	var invitationID uuid.UUID
+	err = tx.QueryRow(r.Context(), `SELECT id FROM invitations WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now()`, tokenHash(request.InvitationToken)).Scan(&invitationID)
+	if err == pgx.ErrNoRows {
+		writeError(w, r, http.StatusBadRequest, "INVITATION_INVALID", "invitation is invalid or expired")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock(hashtextextended('juriona.signup-invitation.' || $1, 0))`, invitationID.String()); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if request.Email != "" {
+		if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock(hashtextextended('juriona.signup-email.' || $1, 0))`, strings.ToLower(request.Email)); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+	}
 	var invitationEmail *string
-	err = tx.QueryRow(r.Context(), `SELECT id, email FROM invitations WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() FOR UPDATE`, tokenHash(request.InvitationToken)).Scan(&invitationID, &invitationEmail)
+	err = tx.QueryRow(r.Context(), `SELECT email FROM invitations WHERE id=$1 AND token_hash=$2 AND used_at IS NULL AND expires_at>now() FOR UPDATE`, invitationID, tokenHash(request.InvitationToken)).Scan(&invitationEmail)
 	if err == pgx.ErrNoRows {
 		writeError(w, r, http.StatusBadRequest, "INVITATION_INVALID", "invitation is invalid or expired")
 		return
@@ -243,6 +269,21 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 	if invitationEmail != nil && !strings.EqualFold(*invitationEmail, request.Email) {
 		writeError(w, r, http.StatusBadRequest, "INVITATION_EMAIL_MISMATCH", "email does not match invitation")
 		return
+	}
+	if request.Email != "" {
+		valid, checkErr := a.checkSignupEmailCode(r.Context(), tx, invitationID, strings.ToLower(request.Email), request.EmailVerificationCode)
+		if checkErr != nil {
+			writeServerError(w, r, checkErr)
+			return
+		}
+		if !valid {
+			if err := tx.Commit(r.Context()); err != nil {
+				writeServerError(w, r, err)
+				return
+			}
+			writeError(w, r, http.StatusBadRequest, "EMAIL_VERIFICATION_INVALID", "email verification code is invalid or expired")
+			return
+		}
 	}
 	var user User
 	err = tx.QueryRow(r.Context(), `INSERT INTO users AS u (email,phone,username,display_name,password_hash,role)
@@ -257,6 +298,13 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 	if _, err := tx.Exec(r.Context(), `UPDATE invitations SET used_at = now() WHERE id = $1`, invitationID); err != nil {
 		writeServerError(w, r, err)
 		return
+	}
+	if request.Email != "" {
+		if _, err := tx.Exec(r.Context(), `UPDATE signup_email_verifications SET consumed_at=now(),updated_at=now()
+			WHERE email=$1 AND invitation_id=$2 AND consumed_at IS NULL`, strings.ToLower(request.Email), invitationID); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
 	}
 	response, err := createSessionWithExecutor(r.Context(), tx, user, a.Config.AccessTokenTTL, a.Config.RefreshTokenTTL)
 	if err != nil {

@@ -228,3 +228,25 @@ func (a *API) updateClient(w http.ResponseWriter, r *http.Request) {
 	a.audit(r.Context(), &user.ID, "update", "client", &clientID, nil)
 	a.getClient(w, r)
 }
+
+func (a *API) deleteClient(w http.ResponseWriter, r *http.Request) {
+	clientID, err := uuid.Parse(chi.URLParam(r, "clientID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid client id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	result, err := a.DB.Exec(r.Context(), `UPDATE clients SET deleted_at=now(),updated_at=now()
+		WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL
+		AND EXISTS (SELECT 1 FROM users WHERE id=$2 AND status='active')`, clientID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "client not found")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "delete", "client", &clientID, nil)
+	w.WriteHeader(http.StatusNoContent)
+}

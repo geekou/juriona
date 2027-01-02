@@ -154,6 +154,41 @@ func (a *API) updateMatter(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id": matterID})
 }
 
+func (a *API) deleteMatter(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	matterID, err := uuid.Parse(chi.URLParam(r, "matterID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid matter id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		return
+	}
+	result, err := a.DB.Exec(r.Context(), `DELETE FROM case_matters m USING cases c JOIN users u ON u.id=c.owner_id
+		WHERE m.id=$1 AND m.case_id=$2 AND c.id=m.case_id AND c.owner_id=$3 AND c.deleted_at IS NULL AND u.status='active'`, matterID, caseID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "matter not found")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "delete", "case_matter", &matterID, map[string]any{"case_id": caseID})
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *API) printCase(w http.ResponseWriter, r *http.Request) {
 	caseID, err := parseUUIDParam(r, "caseID")
 	if err != nil {

@@ -226,6 +226,10 @@ func (a *API) listCaseLawLinks(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, map[string]any{"id": id, "legalDocumentId": docID, "legalArticleId": articleID, "title": title, "reason": reason, "source": source, "verificationStatus": verification, "createdAt": created})
 	}
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -267,7 +271,9 @@ func (a *API) listNews(w http.ResponseWriter, r *http.Request) {
 func (a *API) listTemplates(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	rows, err := a.DB.Query(r.Context(), `SELECT id,category,name,coalesce(description,''),visibility,created_at,updated_at FROM templates WHERE (visibility='shared' OR owner_id=$1) AND ($2='' OR name ILIKE '%'||$2||'%' OR description ILIKE '%'||$2||'%') ORDER BY updated_at DESC LIMIT 200`, user.ID, query)
+	rows, err := a.DB.Query(r.Context(), `SELECT id,category,name,coalesce(description,''),visibility,created_at,updated_at FROM templates
+		WHERE ((owner_id IS NULL AND visibility='shared') OR (owner_id=$1 AND visibility='private'))
+		AND ($2='' OR name ILIKE '%'||$2||'%' OR description ILIKE '%'||$2||'%') ORDER BY updated_at DESC LIMIT 200`, user.ID, query)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -284,7 +290,233 @@ func (a *API) listTemplates(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, map[string]any{"id": id, "category": category, "name": name, "description": description, "visibility": visibility, "createdAt": created, "updatedAt": updated})
 	}
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (a *API) listDefaultTemplates(w http.ResponseWriter, r *http.Request) {
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	rows, err := a.DB.Query(r.Context(), `SELECT id,category,name,coalesce(description,''),created_at,updated_at
+		FROM templates WHERE owner_id IS NULL AND visibility='shared'
+		AND ($1='' OR name ILIKE '%'||$1||'%' OR description ILIKE '%'||$1||'%')
+		ORDER BY updated_at DESC LIMIT 200`, query)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		var id uuid.UUID
+		var category, name, description string
+		var createdAt, updatedAt time.Time
+		if err := rows.Scan(&id, &category, &name, &description, &createdAt, &updatedAt); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		items = append(items, map[string]any{"id": id, "category": category, "name": name, "description": description, "visibility": "shared", "createdAt": createdAt, "updatedAt": updatedAt})
+	}
+	if err := rows.Err(); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+type templateInput struct {
+	Category    string            `json:"category"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	Content     string            `json:"content"`
+	Document    *templateDocument `json:"document,omitempty"`
+}
+
+func validateTemplateInput(w http.ResponseWriter, r *http.Request, input *templateInput) bool {
+	input.Name = strings.TrimSpace(input.Name)
+	input.Category = strings.TrimSpace(input.Category)
+	if input.Name == "" || len([]rune(input.Name)) > 200 || strings.ContainsAny(input.Name, "\r\n\x00") {
+		writeError(w, r, http.StatusBadRequest, "INVALID_TEMPLATE_NAME", "template name is required and limited to 200 characters")
+		return false
+	}
+	if len(input.Category) > 100 || strings.ContainsAny(input.Category, "\r\n\x00") {
+		writeError(w, r, http.StatusBadRequest, "INVALID_TEMPLATE_CATEGORY", "template category is invalid")
+		return false
+	}
+	document, plainText, err := documentFromTemplateInput(input.Content, input.Document)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_TEMPLATE_DOCUMENT", err.Error())
+		return false
+	}
+	input.Document = document
+	input.Content = plainText
+	return true
+}
+
+func (a *API) createPersonalTemplate(w http.ResponseWriter, r *http.Request) {
+	user, _ := currentUser(r.Context())
+	var input templateInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid template body")
+		return
+	}
+	if !validateTemplateInput(w, r, &input) {
+		return
+	}
+	writeCreatedTemplate(w, r, a, &user.ID, user.ID, "private", input)
+}
+
+func (a *API) createDefaultTemplate(w http.ResponseWriter, r *http.Request) {
+	user, _ := currentUser(r.Context())
+	var input templateInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid template body")
+		return
+	}
+	if !validateTemplateInput(w, r, &input) {
+		return
+	}
+	writeCreatedTemplate(w, r, a, nil, user.ID, "shared", input)
+}
+
+func writeCreatedTemplate(w http.ResponseWriter, r *http.Request, a *API, ownerID *uuid.UUID, actorID uuid.UUID, visibility string, input templateInput) {
+	storedContent, err := storeTemplateDocument(input.Document)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_TEMPLATE_DOCUMENT", "could not store template document")
+		return
+	}
+	ctx := r.Context()
+	tx, err := a.DB.Begin(ctx)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	var templateID, versionID uuid.UUID
+	err = tx.QueryRow(ctx, `INSERT INTO templates(owner_id,category,name,description,visibility)
+		VALUES($1,coalesce(nullif($2,''),'general'),$3,nullif($4,''),$5) RETURNING id`, ownerID, input.Category, input.Name, strings.TrimSpace(input.Description), visibility).Scan(&templateID)
+	if err == nil {
+		err = tx.QueryRow(ctx, `INSERT INTO template_versions(template_id,version_number,content,created_by)
+			VALUES($1,1,$2,$3) RETURNING id`, templateID, storedContent, actorID).Scan(&versionID)
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	user, _ := currentUser(ctx)
+	a.audit(ctx, &user.ID, "create", "template", &templateID, map[string]any{"visibility": visibility})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": templateID, "versionId": versionID, "version": 1, "visibility": visibility})
+}
+
+func (a *API) updatePersonalTemplate(w http.ResponseWriter, r *http.Request) {
+	a.updateTemplate(w, r, false)
+}
+
+func (a *API) updateDefaultTemplate(w http.ResponseWriter, r *http.Request) {
+	a.updateTemplate(w, r, true)
+}
+
+func (a *API) updateTemplate(w http.ResponseWriter, r *http.Request, shared bool) {
+	templateID, err := parseUUIDParam(r, "templateID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid template id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	var input templateInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid template body")
+		return
+	}
+	if !validateTemplateInput(w, r, &input) {
+		return
+	}
+	ctx := r.Context()
+	tx, err := a.DB.Begin(ctx)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	var owned uuid.UUID
+	var locked uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM templates WHERE id=$1 AND ((visibility='shared' AND owner_id IS NULL AND $2::boolean) OR (visibility='private' AND owner_id=$3 AND NOT $2::boolean)) FOR UPDATE`, templateID, shared, user.ID).Scan(&locked)
+	if err == pgx.ErrNoRows {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "template not found")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	err = tx.QueryRow(ctx, `UPDATE templates SET category=coalesce(nullif($1,''),'general'),name=$2,description=nullif($3,''),updated_at=now()
+		WHERE id=$4 AND (($5::boolean AND visibility='shared' AND owner_id IS NULL) OR (NOT $5::boolean AND visibility='private' AND owner_id=$6)) RETURNING id`, input.Category, input.Name, strings.TrimSpace(input.Description), templateID, shared, user.ID).Scan(&owned)
+	if err == pgx.ErrNoRows {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "template not found")
+		return
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	var version int
+	err = tx.QueryRow(ctx, `SELECT coalesce(max(version_number),0)+1 FROM template_versions WHERE template_id=$1`, templateID).Scan(&version)
+	var versionID uuid.UUID
+	if err == nil {
+		var storedContent string
+		storedContent, err = storeTemplateDocument(input.Document)
+		if err == nil {
+			err = tx.QueryRow(ctx, `INSERT INTO template_versions(template_id,version_number,content,created_by) VALUES($1,$2,$3,$4) RETURNING id`, templateID, version, storedContent, user.ID).Scan(&versionID)
+		}
+	}
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(ctx, &user.ID, "update", "template", &templateID, map[string]any{"version": version})
+	writeJSON(w, http.StatusOK, map[string]any{"id": templateID, "versionId": versionID, "version": version})
+}
+
+func (a *API) deletePersonalTemplate(w http.ResponseWriter, r *http.Request) {
+	a.deleteTemplate(w, r, false)
+}
+
+func (a *API) deleteDefaultTemplate(w http.ResponseWriter, r *http.Request) {
+	a.deleteTemplate(w, r, true)
+}
+
+func (a *API) deleteTemplate(w http.ResponseWriter, r *http.Request, shared bool) {
+	templateID, err := parseUUIDParam(r, "templateID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid template id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	result, err := a.DB.Exec(r.Context(), `DELETE FROM templates WHERE id=$1 AND ((visibility='shared' AND owner_id IS NULL AND $2::boolean) OR (visibility='private' AND owner_id=$3 AND NOT $2::boolean))`, templateID, shared, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "template not found")
+		return
+	}
+	visibility := "private"
+	if shared {
+		visibility = "shared"
+	}
+	a.audit(r.Context(), &user.ID, "delete", "template", &templateID, map[string]any{"visibility": visibility})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *API) getTemplate(w http.ResponseWriter, r *http.Request) {
@@ -295,18 +527,19 @@ func (a *API) getTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := currentUser(r.Context())
 	var name, category, description, visibility string
-	err = a.DB.QueryRow(r.Context(), `SELECT name,category,coalesce(description,''),visibility FROM templates WHERE id=$1 AND (visibility='shared' OR owner_id=$2)`, id, user.ID).Scan(&name, &category, &description, &visibility)
+	err = a.DB.QueryRow(r.Context(), `SELECT name,category,coalesce(description,''),visibility FROM templates WHERE id=$1 AND ((owner_id IS NULL AND visibility='shared') OR (owner_id=$2 AND visibility='private'))`, id, user.ID).Scan(&name, &category, &description, &visibility)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "template not found")
 		return
 	}
 	var versionID uuid.UUID
 	var version int
-	var content string
-	err = a.DB.QueryRow(r.Context(), `SELECT id,version_number,content FROM template_versions WHERE template_id=$1 ORDER BY version_number DESC LIMIT 1`, id).Scan(&versionID, &version, &content)
+	var storedContent string
+	err = a.DB.QueryRow(r.Context(), `SELECT id,version_number,content FROM template_versions WHERE template_id=$1 ORDER BY version_number DESC LIMIT 1`, id).Scan(&versionID, &version, &storedContent)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "TEMPLATE_VERSION_NOT_FOUND", "template has no version")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "name": name, "category": category, "description": description, "visibility": visibility, "versionId": versionID, "version": version, "content": content})
+	document, content := loadTemplateDocument(storedContent)
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "name": name, "category": category, "description": description, "visibility": visibility, "versionId": versionID, "version": version, "content": content, "document": document})
 }

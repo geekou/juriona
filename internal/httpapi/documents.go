@@ -204,6 +204,153 @@ func (a *API) uploadDocument(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"id": documentID, "versionId": versionID, "size": written, "uploadedAt": uploadedAt.UTC(), "sha256": hex.EncodeToString(hash.Sum(nil)), "scanStatus": "pending", "scanJobId": queueJobID})
 }
 
+func (a *API) saveTemplateToCase(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	templateID, err := parseUUIDParam(r, "templateID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid template id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	if !a.caseAccessOrNotFound(w, r, caseID) {
+		return
+	}
+	var input struct {
+		Title   string `json:"title"`
+		Content string `json:"content"`
+		Document *templateDocument `json:"document"`
+	}
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "invalid template document body")
+		return
+	}
+	input.Title = strings.TrimSpace(input.Title)
+	if input.Title == "" || strings.ContainsAny(input.Title, "\r\n\x00") || len([]rune(input.Title)) > 200 {
+		writeError(w, r, http.StatusBadRequest, "INVALID_DOCUMENT_TITLE", "title is required and limited to 200 characters")
+		return
+	}
+	document, plainText, err := documentFromTemplateInput(input.Content, input.Document)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_DOCUMENT", err.Error())
+		return
+	}
+	input.Document = document
+	input.Content = plainText
+	var templateVisible bool
+	if err := a.DB.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM templates WHERE id=$1 AND ((owner_id IS NULL AND visibility='shared') OR (owner_id=$2 AND visibility='private')))`, templateID, user.ID).Scan(&templateVisible); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !templateVisible {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "template not found")
+		return
+	}
+	data, err := renderTemplateDOCX(input.Document)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_DOCUMENT", "could not generate the DOCX document")
+		return
+	}
+	contentID := uuid.New()
+	storagePath := pathForStorage(a.Config.FileStorageDir, contentID)
+	if err := ensureStoragePath(storagePath); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	file, err := os.OpenFile(storagePath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	written, writeErr := file.Write(data)
+	if writeErr != nil || written != len(data) {
+		_ = file.Close()
+		_ = os.Remove(storagePath)
+		if writeErr != nil {
+			writeServerError(w, r, writeErr)
+		} else {
+			writeServerError(w, r, io.ErrShortWrite)
+		}
+		return
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	hash := sha256.Sum256(data)
+	ctx := r.Context()
+	tx, err := a.DB.Begin(ctx)
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	var lockedCaseOwner uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT c.owner_id FROM cases c JOIN users case_owner ON case_owner.id=c.owner_id AND case_owner.status='active'
+		WHERE c.id=$1 AND c.deleted_at IS NULL AND (c.owner_id=$2 OR EXISTS (
+			SELECT 1 FROM case_collaborations cc JOIN users collaborator ON collaborator.id=cc.user_id AND collaborator.status='active'
+			WHERE cc.case_id=c.id AND cc.user_id=$2 AND cc.revoked_at IS NULL
+		)) FOR KEY SHARE OF c`, caseID, user.ID).Scan(&lockedCaseOwner)
+	if err == pgx.ErrNoRows {
+		_ = os.Remove(storagePath)
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		return
+	}
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	caseOwner := lockedCaseOwner == user.ID
+	var lockedTemplateID uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM templates WHERE id=$1 AND ((owner_id IS NULL AND visibility='shared') OR (owner_id=$2 AND visibility='private')) FOR KEY SHARE`, templateID, user.ID).Scan(&lockedTemplateID)
+	if err == pgx.ErrNoRows {
+		_ = os.Remove(storagePath)
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "template not found")
+		return
+	}
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	var documentID, versionID uuid.UUID
+	var uploadedAt time.Time
+	visibility := "private"
+	if !caseOwner {
+		visibility = "shared"
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO documents(case_id,owner_id,title,visibility,download_allowed) VALUES($1,$2,$3,$4,false) RETURNING id`, caseID, user.ID, input.Title, visibility).Scan(&documentID)
+	if err == nil {
+		err = tx.QueryRow(ctx, `INSERT INTO document_versions(document_id,version_number,storage_key,original_filename,content_type,byte_size,sha256,uploaded_by,scan_status)
+			VALUES($1,1,$2,$3,$4,$5,$6,$7,'pending') RETURNING id,created_at`, documentID, filepath.ToSlash(filepath.Join(contentID.String()[:2], contentID.String())), safeFilename(input.Title+".docx"), templateDOCXMIME, len(data), fmt.Sprintf("%x", hash[:]), user.ID).Scan(&versionID, &uploadedAt)
+	}
+	var scanJobID, queueJobID uuid.UUID
+	if err == nil {
+		err = tx.QueryRow(ctx, `INSERT INTO file_scans(document_version_id,status) VALUES($1,'queued') RETURNING id`, versionID).Scan(&scanJobID)
+	}
+	if err == nil {
+		err = tx.QueryRow(ctx, `INSERT INTO jobs(kind,owner_id,payload) VALUES('file_scan',$1,$2) RETURNING id`, user.ID, mustJSON(map[string]any{"versionId": versionID, "scanId": scanJobID})).Scan(&queueJobID)
+	}
+	if err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		_ = os.Remove(storagePath)
+		writeServerError(w, r, err)
+		return
+	}
+	a.audit(ctx, &user.ID, "create", "document", &documentID, map[string]any{"case_id": caseID, "template_id": templateID, "version_id": versionID, "visibility": visibility})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": documentID, "versionId": versionID, "size": len(data), "uploadedAt": uploadedAt.UTC(), "sha256": fmt.Sprintf("%x", hash[:]), "scanStatus": "pending", "scanJobId": queueJobID})
+}
+
 func (a *API) getDocument(w http.ResponseWriter, r *http.Request) {
 	documentID, err := uuid.Parse(chi.URLParam(r, "documentID"))
 	if err != nil {
@@ -300,6 +447,36 @@ func (a *API) updateDocument(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit(r.Context(), &user.ID, "update", "document", &documentID, nil)
 	a.getDocument(w, r)
+}
+
+func (a *API) deleteDocument(w http.ResponseWriter, r *http.Request) {
+	documentID, err := uuid.Parse(chi.URLParam(r, "documentID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid document id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	result, err := a.DB.Exec(r.Context(), `UPDATE documents d SET deleted_at=now(),updated_at=now()
+		WHERE d.id=$1 AND d.deleted_at IS NULL
+		AND EXISTS (
+			SELECT 1 FROM cases c
+			WHERE c.id=d.case_id AND c.deleted_at IS NULL
+			AND ((c.owner_id=$2 AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.status='active')) OR EXISTS (
+				SELECT 1 FROM case_collaborations cc JOIN users u ON u.id=cc.user_id AND u.status='active'
+				WHERE cc.case_id=c.id AND cc.user_id=$2 AND cc.revoked_at IS NULL
+			))
+			AND (c.owner_id=$2 OR d.owner_id=$2)
+		)`, documentID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document not found")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "delete", "document", &documentID, nil)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *API) uploadDocumentVersion(w http.ResponseWriter, r *http.Request) {

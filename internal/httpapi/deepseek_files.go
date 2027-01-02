@@ -175,7 +175,7 @@ func uploadDeepSeekFileWithTTL(ctx context.Context, client *http.Client, endpoin
 
 func (a *API) listExternalFiles(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
-	rows, err := a.DB.Query(r.Context(), `SELECT f.id,f.document_version_id,f.provider,f.provider_file_id,f.purpose,f.expires_at,f.created_at,v.document_id,d.case_id FROM ai_external_files f JOIN document_versions v ON v.id=f.document_version_id JOIN documents d ON d.id=v.document_id WHERE f.user_id=$1 AND f.deleted_at IS NULL ORDER BY f.created_at DESC`, user.ID)
+	rows, err := a.DB.Query(r.Context(), `SELECT f.id,f.document_version_id,f.provider,f.provider_file_id,f.purpose,f.expires_at,f.created_at,v.document_id,d.case_id FROM ai_external_files f JOIN document_versions v ON v.id=f.document_version_id JOIN documents d ON d.id=v.document_id AND d.deleted_at IS NULL WHERE f.user_id=$1 AND f.deleted_at IS NULL ORDER BY f.created_at DESC`, user.ID)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
@@ -259,7 +259,7 @@ func (a *API) getDocumentAIJob(w http.ResponseWriter, r *http.Request) {
 	var result json.RawMessage
 	var errorMessage string
 	var created, completed *time.Time
-	err = a.DB.QueryRow(r.Context(), `SELECT j.document_id,j.document_version_id,d.case_id,j.kind,j.purpose,j.provider,j.status,coalesce(j.result,'{}'::jsonb),coalesce(j.error_message,''),j.created_at,j.completed_at FROM document_ai_jobs j JOIN documents d ON d.id=j.document_id WHERE j.id=$1 AND j.owner_id=$2`, jobID, user.ID).Scan(&documentID, &versionID, &caseID, &kind, &purpose, &provider, &status, &result, &errorMessage, &created, &completed)
+	err = a.DB.QueryRow(r.Context(), `SELECT j.document_id,j.document_version_id,d.case_id,j.kind,j.purpose,j.provider,j.status,coalesce(j.result,'{}'::jsonb),coalesce(j.error_message,''),j.created_at,j.completed_at FROM document_ai_jobs j JOIN documents d ON d.id=j.document_id AND d.deleted_at IS NULL WHERE j.id=$1 AND j.owner_id=$2`, jobID, user.ID).Scan(&documentID, &versionID, &caseID, &kind, &purpose, &provider, &status, &result, &errorMessage, &created, &completed)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "document AI job not found")
 		return

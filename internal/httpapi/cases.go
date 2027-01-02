@@ -324,6 +324,80 @@ func (a *API) updateCase(w http.ResponseWriter, r *http.Request) {
 	a.getCase(w, r)
 }
 
+func (a *API) deleteCase(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	ctx := r.Context()
+	tx, err := a.DB.Begin(ctx)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	var lockedID uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM cases c JOIN users u ON u.id=c.owner_id AND u.status='active'
+		WHERE c.id=$1 AND c.owner_id=$2 AND c.deleted_at IS NULL FOR UPDATE OF c`, caseID, user.ID).Scan(&lockedID)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		return
+	}
+	rows, err := tx.Query(ctx, `SELECT id FROM ai_runs WHERE case_id=$1 AND status IN ('queued','running') FOR UPDATE`, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	runIDs := make([]uuid.UUID, 0)
+	for rows.Next() {
+		var runID uuid.UUID
+		if err := rows.Scan(&runID); err != nil {
+			rows.Close()
+			writeServerError(w, r, err)
+			return
+		}
+		runIDs = append(runIDs, runID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		writeServerError(w, r, err)
+		return
+	}
+	rows.Close()
+	if _, err := tx.Exec(ctx, `UPDATE cases SET deleted_at=now(),version=version+1,updated_at=now() WHERE id=$1`, caseID); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if _, err := tx.Exec(ctx, `UPDATE ai_runs SET status='failed',completed_at=now(),error_code='CASE_DELETED',error_message='the case was deleted'
+		WHERE case_id=$1 AND status IN ('queued','running')`, caseID); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if _, err := tx.Exec(ctx, `UPDATE transcriptions SET status='failed',error_message='the case was deleted',updated_at=now()
+		WHERE case_id=$1 AND status IN ('queued','running')`, caseID); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if _, err := tx.Exec(ctx, `UPDATE document_ai_jobs j SET status='failed',error_message='the case was deleted',completed_at=now()
+		FROM documents d WHERE d.id=j.document_id AND d.case_id=$1 AND j.status IN ('queued','running')`, caseID); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	for _, runID := range runIDs {
+		if cancel, ok := aiRunCancels.Load(runID.String()); ok {
+			cancel.(context.CancelFunc)()
+		}
+	}
+	a.audit(ctx, &user.ID, "delete", "case", &caseID, nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func nullableString(value string) any {
 	if value == "" {
 		return nil
@@ -669,6 +743,41 @@ func (a *API) updateParty(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit(r.Context(), &user.ID, "update", "case_party", &partyID, map[string]any{"case_id": caseID})
 	writeJSON(w, http.StatusOK, map[string]any{"id": partyID})
+}
+
+func (a *API) deleteParty(w http.ResponseWriter, r *http.Request) {
+	caseID, err := parseUUIDParam(r, "caseID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid case id")
+		return
+	}
+	partyID, err := uuid.Parse(chi.URLParam(r, "partyID"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid party id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	owner, err := a.isCaseOwner(r.Context(), user.ID, caseID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !owner {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "case not found")
+		return
+	}
+	result, err := a.DB.Exec(r.Context(), `DELETE FROM case_parties p USING cases c JOIN users u ON u.id=c.owner_id
+		WHERE p.id=$1 AND p.case_id=$2 AND c.id=p.case_id AND c.owner_id=$3 AND c.deleted_at IS NULL AND u.status='active'`, partyID, caseID, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "party not found")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "delete", "case_party", &partyID, map[string]any{"case_id": caseID})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *API) clientOwnedBy(r *http.Request, userID, clientID uuid.UUID) bool {

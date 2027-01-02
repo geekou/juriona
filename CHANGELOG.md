@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Store template bodies as editable rich-text document structures and generate genuine DOCX files when saving them to cases. Support font family, point size, bold runs, paragraph alignment and spacing, line spacing and optional continuous line numbers. Keep plain-text template input compatible.
+- Restrict shared template management to admins, keep personal templates private to their owners, version template edits, and save edited bodies as scanned case documents. Apply migration `00028_shared_template_ownership.sql` before updating the API.
+- Support administrator-managed shared templates and user-owned private templates, with editable version history and deletion. Save edited template content as a scanned TXT document in an owned case.
+- Add email-verified password reset endpoints. Password reset uses the same Spug mail template, expires after 10 minutes, limits retries and resends, consumes codes once, and revokes all sessions after a successful reset. Apply migration `00027_password_reset_email_verifications.sql` before updating the API.
+- Require Spug email verification for invited registration. Add expiring, single-use signup codes, failed-attempt and resend limits, and server-side template configuration. Phone-only signup is temporarily unavailable; login still uses identifier and password without a code. Apply migration `00026_signup_email_verifications.sql` before updating the API.
+- Add DELETE operations for cases, clients, case parties, documents, calendar events, tasks, case matters and financial entries. Soft-delete cases, clients, documents and financial entries; delete the other resources directly. Keep owner and case-access checks and document the endpoints for clients.
 - Apply migration `00025` before updating the API and Worker. Issue single-use invitation codes without an email restriction. Keep existing restricted codes valid for their original mailbox. Support email, phone and username for registration, sign-in and collaborator lookup. Confirm phone and username changes with the current password and revoke all sessions.
 - Let case owners reopen closed cases and show the first and latest document upload times. Retire the conflict-check endpoint while preserving historical records.
 - Remove currency fields from ledger requests, responses and new financial CSV files. Keep legacy amounts and report how many entries were excluded from the previous default summary unit.

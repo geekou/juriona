@@ -37,11 +37,62 @@ paths:
       summary: '轮换会话令牌'
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [refreshToken], properties: {refreshToken: {type: string}}}}}}
       responses: {'200': {$ref: '#/components/responses/TokenResponse'}, '401': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}
+  /auth/email-verifications:
+    post:
+      tags: [Auth]
+      summary: 发送注册邮箱验证码
+      description: 需要有效的一次性邀请码。验证码 10 分钟有效；同一邮箱或邀请码每 60 秒最多发送一次。仅发送邮件，不创建账号、不消耗邀请码。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [invitationToken, email]
+              properties:
+                invitationToken: {type: string, minLength: 1, writeOnly: true}
+                email: {type: string, format: email, maxLength: 254}
+      responses: {'202': {description: 邮件请求已被 Spug 受理}, '400': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '429': {$ref: '#/components/responses/Error'}, '502': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}}
+  /auth/password-resets:
+    post:
+      tags: [Auth]
+      summary: 发送找回密码验证码
+      description: 向已启用账号的登录邮箱发送验证码。无论邮箱是否存在、是否在发送冷却期内或 Spug 是否受理，响应内容均相同以避免泄露账号状态。验证码 10 分钟有效，同一邮箱 60 秒最多发送一次。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: {type: string, format: email, maxLength: 254}
+      responses: {'202': {description: 请求已受理，响应内容统一以避免泄露账号是否存在}, '400': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}}
+  /auth/password-resets/confirm:
+    post:
+      tags: [Auth]
+      summary: 使用邮箱验证码重置密码
+      description: 验证成功后设置新密码，并撤销该账号所有访问和刷新令牌。登录不需要验证码。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, emailVerificationCode, newPassword]
+              properties:
+                email: {type: string, format: email, maxLength: 254}
+                emailVerificationCode: {type: string, pattern: '^[0-9]{6}$', writeOnly: true}
+                newPassword: {type: string, format: password, minLength: 10, writeOnly: true}
+      responses: {'200': {description: 密码已重置}, '400': {$ref: '#/components/responses/Error'}, '500': {$ref: '#/components/responses/Error'}}
   /auth/register:
     post:
       tags: [Auth]
       summary: 使用一次性邀请码注册律师账号
-      description: 提交一个或多个登录标识。新邀请码不限制邮箱，升级前签发的限邮箱邀请码仍需填写原邮箱。邮箱和手机号不发送验证码，注册成功自动登录。
+      description: 必须提交 email 和 emailVerificationCode；phone 和 username 可选。邮箱需先调用 /auth/email-verifications 验证。升级前签发的限邮箱邀请码仍需填写原邮箱。注册成功自动登录；登录本身仍使用标识和密码，不用验证码。
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RegisterRequest'}}}}
       responses: {'201': {$ref: '#/components/responses/TokenResponse'}, '400': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}}
   /me:
@@ -355,6 +406,12 @@ paths:
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CaseUpdate'}}}}
       responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CaseDetail'}}}}, '403': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
       description: 仅案件所有者可更新。省略字段保留原值；日期、开庭时间和客户关联可传 null 清除。新增或修改当事人请使用独立当事人接口。
+    delete:
+      tags: [Cases]
+      security: [{bearerAuth: []}]
+      summary: 软删除案件
+      description: 仅案件所有者可删除。相关数据保留在数据库中，但案件及案件关联资源对用户不可见。
+      responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}
   /cases/{caseID}/collaborators:
     parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}]
     get:
@@ -744,14 +801,17 @@ paths:
     post: {tags: [Cases], security: [{bearerAuth: []}], summary: 新增办理事项, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatterInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/matters/{matterID}:
     patch: {tags: [Cases], security: [{bearerAuth: []}], summary: 更新办理事项, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: matterID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatterUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Cases], security: [{bearerAuth: []}], summary: 删除办理事项, description: '仅案件所有者可删除，成功返回 204。', parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: matterID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/parties:
     get: {tags: [Cases], security: [{bearerAuth: []}], summary: 案件当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}}
     post: {tags: [Cases], security: [{bearerAuth: []}], summary: 新增当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PartyInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /cases/{caseID}/parties/{partyID}:
     patch: {tags: [Cases], security: [{bearerAuth: []}], summary: 更新当事人, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: partyID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PartyUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Cases], security: [{bearerAuth: []}], summary: 删除当事人, description: '仅案件所有者可删除，成功返回 204。', parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: partyID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /clients/{clientID}:
     get: {tags: [Clients], security: [{bearerAuth: []}], summary: 客户详情, parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
     patch: {tags: [Clients], security: [{bearerAuth: []}], summary: 更新客户, parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ClientUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: 省略的字段保持原值，name 不能改为空白。}
+    delete: {tags: [Clients], security: [{bearerAuth: []}], summary: 软删除客户, description: '仅当前账号可删除。关联案件中的历史客户关联保留，但该客户不再出现在客户查询结果中。', parameters: [{in: path, name: clientID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /clients/{clientID}/cases:
     get:
       tags: [Clients]
@@ -791,11 +851,14 @@ paths:
         '404': {$ref: '#/components/responses/Error'}
   /calendar-events/{eventID}:
     patch: {tags: [Planner], security: [{bearerAuth: []}], summary: 更新日程, parameters: [{in: path, name: eventID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CalendarEventUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}, description: 部分更新，传入的开始或结束时间会结合已有时间校验。结束早于开始返回 400 INVALID_TIME_RANGE。}
+    delete: {tags: [Planner], security: [{bearerAuth: []}], summary: 删除日程, description: '日程所有者或可访问的协作案件成员可删除协作日程。成功返回 204。', parameters: [{in: path, name: eventID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /tasks/{taskID}:
     patch: {tags: [Planner], security: [{bearerAuth: []}], summary: 更新待办, parameters: [{in: path, name: taskID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TaskUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Planner], security: [{bearerAuth: []}], summary: 删除待办, description: '待办所有者或可访问的协作案件成员可删除协作待办。成功返回 204。', parameters: [{in: path, name: taskID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /documents/{documentID}:
     get: {tags: [Documents], security: [{bearerAuth: []}], summary: 文档详情, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentDetail'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
     patch: {tags: [Documents], security: [{bearerAuth: []}], summary: 更新文档可见性和下载权限, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentUpdate'}}}}, responses: {'200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentDetail'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Documents], security: [{bearerAuth: []}], summary: 软删除文档, description: '文档上传者或案件所有者可删除。文件和版本保留在存储中，但材料、下载和外发入口失效。', parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /documents/{documentID}/versions:
     post: {tags: [Documents], security: [{bearerAuth: []}], summary: 上传文档新版本, parameters: [{in: path, name: documentID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}}}}}}, responses: {'201': {description: 文件已保存，异步扫描已排队, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentVersionCreated'}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '413': {$ref: '#/components/responses/Error'}}}
   /documents/{documentID}/content:
@@ -827,6 +890,7 @@ paths:
     post: {tags: [Mail], security: [{bearerAuth: []}], summary: 确认邮件已提交并修正草稿状态, parameters: [{in: path, name: draftID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConfirmationInput'}}}}, responses: {'200': {description: Resolved}, '409': {$ref: '#/components/responses/Error'}, '400': {$ref: '#/components/responses/Error'}}}
   /financial-entries/{entryID}:
     patch: {tags: [Finance], security: [{bearerAuth: []}], summary: 更新财务流水, parameters: [{in: path, name: entryID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/FinancialEntryUpdate'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Finance], security: [{bearerAuth: []}], summary: 软删除财务流水, description: '仅当前账号可删除；该流水不再显示或计入汇总和新生成的导出。', parameters: [{in: path, name: entryID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: 已删除}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /laws:
     get:
       tags: [Legal]
@@ -907,9 +971,20 @@ paths:
   /news:
     get: {tags: [Legal], security: [{bearerAuth: []}], summary: 法规资讯, parameters: [{in: query, name: date, schema: {type: string, format: date}}], responses: {'200': {$ref: '#/components/responses/List'}, '400': {$ref: '#/components/responses/Error'}}}
   /templates:
-    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 文书模板列表, parameters: [{in: query, name: q, schema: {type: string}}], responses: {'200': {$ref: '#/components/responses/List'}}}
+    get: {tags: [Legal], security: [{bearerAuth: []}], summary: 全员预设和本人私有文书模板, parameters: [{in: query, name: q, schema: {type: string}}], responses: {'200': {$ref: '#/components/responses/List'}}}
+    post: {tags: [Legal], security: [{bearerAuth: []}], summary: 创建本人私有模板, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TemplateInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}}}
   /templates/{templateID}:
     get: {tags: [Legal], security: [{bearerAuth: []}], summary: 模板最新版本, parameters: [{in: path, name: templateID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: OK}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    patch: {tags: [Legal], security: [{bearerAuth: []}], summary: 编辑本人私有模板并追加正文版本, parameters: [{in: path, name: templateID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TemplateInput'}}}}, responses: {'200': {description: 已保存为新版本}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Legal], security: [{bearerAuth: []}], summary: 删除本人私有模板, parameters: [{in: path, name: templateID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}, '404': {$ref: '#/components/responses/Error'}}}
+  /admin/templates:
+    get: {tags: [Admin], security: [{bearerAuth: []}], summary: 查看全员预设模板, parameters: [{in: query, name: q, schema: {type: string}}], responses: {'200': {$ref: '#/components/responses/List'}, '403': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Admin], security: [{bearerAuth: []}], summary: 创建全员预设模板, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TemplateInput'}}}}, responses: {'201': {description: Created}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}}
+  /admin/templates/{templateID}:
+    patch: {tags: [Admin], security: [{bearerAuth: []}], summary: 编辑全员预设模板并追加正文版本, parameters: [{in: path, name: templateID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TemplateInput'}}}}, responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Admin], security: [{bearerAuth: []}], summary: 删除全员预设模板, parameters: [{in: path, name: templateID, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: Deleted}, '403': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
+  /cases/{caseID}/templates/{templateID}/save:
+    post: {tags: [Documents], security: [{bearerAuth: []}], summary: 将编辑后的模板正文保存为案件 DOCX 文档, description: 有权访问案件的用户可保存。所有者保存为私人文档，协作者保存为共享且不可由本人授予下载权限的文档。可提交 document 富文本结构；旧 content 纯文本字段兼容并按默认格式生成 DOCX。文件进入现有文档扫描队列。, parameters: [{in: path, name: caseID, required: true, schema: {type: string, format: uuid}}, {in: path, name: templateID, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [title], properties: {title: {type: string, minLength: 1, maxLength: 200}, content: {type: string, maxLength: 1048576}, document: {$ref: '#/components/schemas/TemplateDocument'}}, anyOf: [{required: [content]}, {required: [document]}]}}}}, responses: {'201': {description: DOCX 案件文档已创建并排队扫描}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /exports/{exportID}/content:
     get: {tags: [Jobs], security: [{bearerAuth: []}], summary: 下载已完成导出, parameters: [{in: path, name: exportID, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: CSV file, content: {text/csv: {schema: {type: string, format: binary}}}}, '400': {$ref: '#/components/responses/Error'}, '404': {$ref: '#/components/responses/Error'}}}
   /transcriptions/{transcriptionID}:
@@ -1297,11 +1372,11 @@ components:
     RegisterRequest:
       type: object
       additionalProperties: false
-      required: [invitationToken, displayName, password]
-      anyOf: [{required: [email]}, {required: [phone]}, {required: [username]}]
+      required: [invitationToken, email, emailVerificationCode, displayName, password]
       properties:
         invitationToken: {type: string, minLength: 1, writeOnly: true}
         email: {type: string, format: email, maxLength: 254}
+        emailVerificationCode: {type: string, pattern: '^[0-9]{6}$', writeOnly: true}
         phone: {$ref: '#/components/schemas/Phone'}
         username: {$ref: '#/components/schemas/Username'}
         displayName: {type: string, minLength: 1, description: 昵称}
@@ -1365,6 +1440,10 @@ components:
         - type: object
           properties:
             useCaseClient: {type: boolean, description: 关联本次选中或新建的委托客户；不可与该当事人的 clientId 同用}
+    TemplateInput: {type: object, additionalProperties: false, required: [name], properties: {name: {type: string, minLength: 1, maxLength: 200}, category: {type: string, maxLength: 100}, description: {type: string}, content: {type: string, maxLength: 1048576, description: 兼容纯文本输入}, document: {$ref: '#/components/schemas/TemplateDocument'}}, anyOf: [{required: [content]}, {required: [document]}]}
+    TemplateDocument: {type: object, required: [paragraphs], properties: {fontFamily: {type: string, default: 宋体, maxLength: 64}, fontSize: {type: integer, minimum: 8, maximum: 72, default: 12, description: 字号，单位为磅}, lineSpacing: {type: integer, minimum: 50, maximum: 300, default: 100, description: 行距百分比}, lineNumbers: {type: boolean, default: false, description: Word 连续行号}, paragraphs: {type: array, minItems: 1, maxItems: 2000, items: {$ref: '#/components/schemas/TemplateParagraph'}}}}
+    TemplateParagraph: {type: object, required: [runs], properties: {alignment: {type: string, enum: [left, center, right, justify]}, spacingBefore: {type: integer, minimum: 0, maximum: 72, description: 段前距，单位为磅}, spacingAfter: {type: integer, minimum: 0, maximum: 72, description: 段后距，单位为磅}, lineSpacing: {type: integer, minimum: 50, maximum: 300, description: 行距百分比}, runs: {type: array, maxItems: 2000, items: {$ref: '#/components/schemas/TemplateRun'}}}}
+    TemplateRun: {type: object, required: [text], properties: {text: {type: string}, fontFamily: {type: string, maxLength: 64}, fontSize: {type: integer, minimum: 8, maximum: 72, description: 字号，单位为磅}, bold: {type: boolean}}}
     ClientInput: {type: object, required: [name], properties: {name: {type: string}, clientType: {type: string, enum: [individual, company, other], default: individual}, phone: {type: string}, email: {type: string, description: 允许空字符串；非空时须为单个邮箱地址。}, address: {type: string}, notes: {type: string}}}
     AIRunInput: {type: object, required: [message], properties: {message: {type: string}, model: {type: string, description: 从 GET /ai/models 选择。省略沿用账号默认值。}, thinking: {type: string, enum: [none, low, high, max], description: 省略时采用账号的 thinkingDefault。}, attachmentIds: {type: array, maxItems: 10, uniqueItems: true, items: {type: string, format: uuid}, description: 临时附件，要求 deepseek-flash。不能与 public_search 或 CLI Agent 同用。}, agentMode: {type: string, enum: [coordinator, chain, parallel, cycle, team, swarm, graph, workflow, a2a, codex, claude_code], default: coordinator, description: trpc-agent-go 编排或 CLI Agent 模式}, externalScope: {type: string, enum: [none, public_search, approved_documents], default: none}, publicSearchConfirmed: {type: boolean, description: public_search 时必须为 true}, documentsConfirmed: {type: boolean, description: approved_documents 时必须为 true}, documentIds: {type: array, items: {type: string, format: uuid}, description: 仅用于 approved_documents，需确认并提供可访问的文档 ID。}}}
     FinancialEntryInput: {type: object, additionalProperties: false, required: [entryType, amount, occurredOn], properties: {caseId: {type: string, format: uuid}, entryType: {type: string, enum: [income, expense]}, amount: {type: string}, occurredOn: {type: string, format: date}, category: {type: string}, description: {type: string}}}

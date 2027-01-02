@@ -149,6 +149,28 @@ func (a *API) updateFinancialEntry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
 }
 
+func (a *API) deleteFinancialEntry(w http.ResponseWriter, r *http.Request) {
+	id, err := parseUUIDParam(r, "entryID")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "invalid entry id")
+		return
+	}
+	user, _ := currentUser(r.Context())
+	result, err := a.DB.Exec(r.Context(), `UPDATE financial_entries SET deleted_at=now(),updated_at=now()
+		WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL
+		AND EXISTS (SELECT 1 FROM users WHERE id=$2 AND status='active')`, id, user.ID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "financial entry not found")
+		return
+	}
+	a.audit(r.Context(), &user.ID, "delete", "financial_entry", &id, nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *API) financeSummary(w http.ResponseWriter, r *http.Request) {
 	user, _ := currentUser(r.Context())
 	query := r.URL.Query()

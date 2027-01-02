@@ -52,8 +52,9 @@ func (u *User) scanTargets() []any {
 }
 
 type API struct {
-	chatTransport http.RoundTripper // Optional transport for provider tests.
-	flkTransport  http.RoundTripper // Optional transport for FLK tests.
+	chatTransport         http.RoundTripper // Optional transport for provider tests.
+	flkTransport          http.RoundTripper // Optional transport for FLK tests.
+	verificationTransport http.RoundTripper // Optional transport for signup verification tests.
 	DB            *pgxpool.Pool
 	Config        config.Config
 	Logger        *slog.Logger
@@ -106,6 +107,9 @@ func (a *API) Routes() http.Handler {
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Post("/auth/login", a.login)
 		r.Post("/auth/refresh", a.refresh)
+		r.Post("/auth/email-verifications", a.sendEmailVerification)
+		r.Post("/auth/password-resets", a.requestPasswordReset)
+		r.Post("/auth/password-resets/confirm", a.confirmPasswordReset)
 		r.Post("/auth/register", a.register)
 		r.Group(func(r chi.Router) {
 			r.Use(a.authenticate)
@@ -132,35 +136,42 @@ func (a *API) Routes() http.Handler {
 			r.Get("/cases/statistics", a.caseStatistics)
 			r.Get("/cases/{caseID}", a.getCase)
 			r.Patch("/cases/{caseID}", a.updateCase)
+			r.Delete("/cases/{caseID}", a.deleteCase)
 			r.Post("/cases/{caseID}/close", a.closeCase)
 			r.Post("/cases/{caseID}/reopen", a.reopenCase)
 			r.Get("/cases/{caseID}/print", a.printCase)
 			r.Get("/cases/{caseID}/matters", a.listMatters)
 			r.Post("/cases/{caseID}/matters", a.createMatter)
 			r.Patch("/cases/{caseID}/matters/{matterID}", a.updateMatter)
+			r.Delete("/cases/{caseID}/matters/{matterID}", a.deleteMatter)
 			r.Get("/cases/{caseID}/collaborators", a.listCollaborators)
 			r.Post("/cases/{caseID}/collaborators", a.addCollaborator)
 			r.Delete("/cases/{caseID}/collaborators/{userID}", a.removeCollaborator)
 			r.Get("/cases/{caseID}/parties", a.listParties)
 			r.Post("/cases/{caseID}/parties", a.createParty)
 			r.Patch("/cases/{caseID}/parties/{partyID}", a.updateParty)
+			r.Delete("/cases/{caseID}/parties/{partyID}", a.deleteParty)
 			r.Get("/clients", a.listClients)
 			r.Post("/clients", a.createClient)
 			r.Get("/clients/{clientID}", a.getClient)
 			r.Get("/clients/{clientID}/cases", a.listClientCases)
 			r.Patch("/clients/{clientID}", a.updateClient)
+			r.Delete("/clients/{clientID}", a.deleteClient)
 			r.Get("/calendar-events", a.listEvents)
 			r.Post("/calendar-events", a.createEvent)
 			r.Patch("/calendar-events/{eventID}", a.updateEvent)
+			r.Delete("/calendar-events/{eventID}", a.deleteEvent)
 			r.Get("/tasks", a.listTasks)
 			r.Post("/tasks", a.createTask)
 			r.Patch("/tasks/{taskID}", a.updateTask)
+			r.Delete("/tasks/{taskID}", a.deleteTask)
 			r.Get("/cases/{caseID}/documents", a.listDocuments)
 			r.Post("/cases/{caseID}/documents", a.uploadDocument)
 			r.Get("/cases/{caseID}/document-folders", a.listDocumentFolders)
 			r.Post("/cases/{caseID}/document-folders", a.createDocumentFolder)
 			r.Get("/documents/{documentID}", a.getDocument)
 			r.Patch("/documents/{documentID}", a.updateDocument)
+			r.Delete("/documents/{documentID}", a.deleteDocument)
 			r.Post("/documents/{documentID}/versions", a.uploadDocumentVersion)
 			r.Get("/documents/{documentID}/content", a.downloadDocument)
 			r.Get("/ai/chats", a.listChats)
@@ -199,6 +210,7 @@ func (a *API) Routes() http.Handler {
 			r.Get("/financial-entries", a.listFinancialEntries)
 			r.Post("/financial-entries", a.createFinancialEntry)
 			r.Patch("/financial-entries/{entryID}", a.updateFinancialEntry)
+			r.Delete("/financial-entries/{entryID}", a.deleteFinancialEntry)
 			r.Get("/finance/summary", a.financeSummary)
 			r.Get("/laws", a.listLegalDocuments)
 			r.Get("/laws/{lawID}", a.getLegalDocument)
@@ -208,7 +220,11 @@ func (a *API) Routes() http.Handler {
 			r.Get("/cases/{caseID}/law-links", a.listCaseLawLinks)
 			r.Get("/news", a.listNews)
 			r.Get("/templates", a.listTemplates)
+			r.Post("/templates", a.createPersonalTemplate)
 			r.Get("/templates/{templateID}", a.getTemplate)
+			r.Patch("/templates/{templateID}", a.updatePersonalTemplate)
+			r.Delete("/templates/{templateID}", a.deletePersonalTemplate)
+			r.Post("/cases/{caseID}/templates/{templateID}/save", a.saveTemplateToCase)
 			r.Post("/calculators/{kind}/calculate", a.calculate)
 			r.Post("/exports", a.createExport)
 			r.Get("/exports", a.listExports)
@@ -247,6 +263,10 @@ func (a *API) Routes() http.Handler {
 		r.Post("/api/v1/admin/laws/sync", a.syncLegalCatalog)
 		r.Post("/api/v1/admin/laws/sync/batch", a.queueLegalCatalogBatch)
 		r.Get("/api/v1/admin/laws/sync/status", a.legalCatalogSyncStatus)
+		r.Get("/api/v1/admin/templates", a.listDefaultTemplates)
+		r.Post("/api/v1/admin/templates", a.createDefaultTemplate)
+		r.Patch("/api/v1/admin/templates/{templateID}", a.updateDefaultTemplate)
+		r.Delete("/api/v1/admin/templates/{templateID}", a.deleteDefaultTemplate)
 		r.Get("/api/v1/admin/navigation", a.listDefaultNavigation)
 		r.Post("/api/v1/admin/navigation", a.createNavigation(true))
 		r.Put("/api/v1/admin/navigation/order", a.reorderNavigation(true))

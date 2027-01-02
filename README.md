@@ -10,12 +10,12 @@
 
 | 功能 | 可以做什么 |
 | --- | --- |
-| 账号与协作 | 首次部署自动创建有管理权限的律师；管理员生成一次性邀请码。律师可用邮箱、手机号或用户名注册和登录，可修改昵称、头像、登录邮箱、手机号、用户名和密码。案件所有者按案授权，私人备注、独立客户档案和财务信息保持私有。 |
+| 账号与协作 | 首次部署自动创建有管理权限的律师；管理员生成一次性邀请码。新注册必须通过 Spug 邮件验证码验证邮箱，找回密码也需要邮箱验证码；手机号和用户名可作为附加登录标识；登录只需账号标识和密码。律师可修改昵称、头像、登录邮箱、手机号、用户名和密码。案件所有者按案授权，私人备注、独立客户档案和财务信息保持私有。 |
 | 案件与日程 | 管理案件阶段、办理事项、当事人和客户，支持结案和重新办理，跟踪开庭日程和待办期限。 |
 | 常用导航 | 管理员发布默认导航；用户可添加个人导航、收藏、隐藏或排序，设置随账号同步。 |
 | 文档与邮件 | 查看首次及最新上传时间，管理文件版本、共享和下载权限，查看收件箱，编写草稿并附加案件文档。 |
 | AI 辅助 | 普通聊天支持多轮追问和流式回复，只使用当前对话文本。Agent 可在授权范围内处理案件任务，支持文档识别、录音转写和人工确认写入。 |
-| 财务与法律工具 | 登记收支流水并按日期汇总，查阅法规、资讯与模板，计算诉讼费、保全费和迟延履行利息。 |
+| 财务与法律工具 | 登记收支流水并按日期汇总，查阅法规和资讯；管理员可预设全员文书模板，用户可维护私有模板，使用字体、字号、加粗、行距和行号等格式并保存为 DOCX 案件文档。计算诉讼费、保全费和迟延履行利息。 |
 | 数据管理 | 导出业务数据，查看审计记录，创建加密备份并在隔离环境中验证恢复。 |
 
 ## 当前版本部署
@@ -24,7 +24,7 @@
 
 ### Docker Compose（推荐）
 
-安装 Docker 和 Compose v2。首次部署可在 `.env` 中设置 `JURIONA_INITIAL_LAWYER_EMAIL` 为自己的邮箱，默认是 `lawyer@juriona.local`。准备配置并启动服务：
+安装 Docker 和 Compose v2。首次部署可在 `.env` 中设置 `JURIONA_INITIAL_LAWYER_EMAIL` 为自己的邮箱，默认是 `lawyer@juriona.local`。开放邀请注册前，还需在 `.env` 中设置 Spug 邮件验证码模板编码 `JURIONA_SPUG_MAIL_TEMPLATE_CODE`，并按 Spug 文档将服务器出口 IP 加入邮件接口白名单。准备配置并启动服务：
 
 ```bash
 cp -n .env.example .env
@@ -43,7 +43,7 @@ docker compose exec api cat /run/juriona/secrets/initial-lawyer-password
 
 ### 本机部署
 
-准备 Go 1.23+ 和 PostgreSQL 17，先创建数据库，并确保迁移账号能创建 `pgcrypto` 和 `pg_trgm` 扩展。首次部署时将 `.env.example` 复制为 `.env`，填写实际的 `JURIONA_DATABASE_URL` 和稳定的随机 `JURIONA_ENCRYPTION_KEY`。以下命令使用 Bash：
+准备 Go 1.23+ 和 PostgreSQL 17，先创建数据库，并确保迁移账号能创建 `pgcrypto` 和 `pg_trgm` 扩展。首次部署时将 `.env.example` 复制为 `.env`，填写实际的 `JURIONA_DATABASE_URL` 和稳定的随机 `JURIONA_ENCRYPTION_KEY`。启用邀请注册前，将 Spug 模板编码配置到 `JURIONA_SPUG_MAIL_TEMPLATE_CODE`，并将服务器出口 IP 加入 Spug 邮件接口白名单。以下命令使用 Bash：
 
 ```bash
 set -a
@@ -53,7 +53,7 @@ go run ./cmd/juriona-migrate -command up
 go run ./cmd/juriona-migrate -command status
 ```
 
-确认最新迁移 `00025_account_identifiers.sql` 已显示应用时间。在当前终端运行 `go run ./cmd/juriona-api`，API 会在首次启动时创建具备管理权限的律师，并将随机初始密码写入 `./data/initial-lawyer.secret`。可用 `JURIONA_INITIAL_LAWYER_EMAIL` 和 `JURIONA_INITIAL_LAWYER_PASSWORD_FILE` 指定邮箱和密码文件路径；若该路径已有密码文件，则使用其中的密码。已有具备管理权限的账号时，API 不会创建账号或重写密码。
+确认最新迁移 `00028_shared_template_ownership.sql` 已显示应用时间。在当前终端运行 `go run ./cmd/juriona-api`，API 会在首次启动时创建具备管理权限的律师，并将随机初始密码写入 `./data/initial-lawyer.secret`。可用 `JURIONA_INITIAL_LAWYER_EMAIL` 和 `JURIONA_INITIAL_LAWYER_PASSWORD_FILE` 指定邮箱和密码文件路径；若该路径已有密码文件，则使用其中的密码。已有具备管理权限的账号时，API 不会创建账号或重写密码。
 
 另开终端，进入项目根目录，按上面的步骤加载同一份 `.env`，运行 `go run ./cmd/juriona-worker`。
 
@@ -69,7 +69,11 @@ Worker 可直接提取 DOCX 法规正文。需要为二进制 WPS/DOC 和带文�
 
 **如何注册律师账号？**
 
-首次部署自动创建一个有管理权限的律师。该律师登录后可创建不绑定邮箱的一次性邀请码。受邀律师提交邀请码、昵称、密码以及邮箱、手机号、用户名中的至少一项即可注册，默认没有管理权限。升级前签发的限邮箱邀请码仍需使用原邮箱。
+首次部署自动创建一个有管理权限的律师。该律师登录后可创建不绑定邮箱的一次性邀请码。受邀律师先用邀请码和邮箱申请验证码，再提交邀请码、验证后的邮箱、验证码、昵称和密码注册；手机号和用户名可选。默认没有管理权限。升级前签发的限邮箱邀请码仍需使用原邮箱。手机号注册目前不开放。
+
+**如何找回密码？**
+
+在登录页提交邮箱到 `POST /api/v1/auth/password-resets`，收到验证码后调用 `POST /api/v1/auth/password-resets/confirm` 提交邮箱、6 位验证码和新密码。成功后所有设备的登录会话失效；登录本身不需要验证码。
 
 **原有财务数据如何处理？**
 

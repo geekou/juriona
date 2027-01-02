@@ -19,16 +19,25 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 ## 邀请与注册
 
-1. 管理员调用 `POST /admin/invitations`，请求体留空或发送 `{}`。响应为 `201`，包含 `id`、`token` 和 `expiresAt`。只在创建成功时展示一次邀请码 `token`，可复制后私下交给受邀人。发送邮箱字段会返回 `400`。
-2. 注册页提交 `POST /auth/register`，必填 `invitationToken`、`displayName`（昵称）和 `password`（至少 10 个字符）。另填 `email`、`phone`、`username` 中的一项或多项。以下是仅使用手机号注册的示例。
+1. 管理员调用 `POST /admin/invitations`，请求体留空或发送 `{}`。响应为 `201`，包含 `id`、`token` 和 `expiresAt`。只在创建成功时展示一次邀请码 `token`，可复制后私下交给受邀人。
+2. 注册页必须填写邮箱。先调用 `POST /auth/email-verifications` 发送 `{"invitationToken":"管理员提供的码","email":"lawyer@example.org"}`。Spug 接受发送后返回 `202`、`expiresAt`、`resendAfter` 和 `requestId`；把邮件中的 6 位码填入注册表单。验证码 10 分钟有效，每个邮箱或邀请码 60 秒只能申请一次。重复邮箱返回 `409 EMAIL_ALREADY_EXISTS`，发送太频繁返回 `429 VERIFICATION_RATE_LIMITED`；`503 EMAIL_VERIFICATION_UNAVAILABLE` 表示服务端未配置 Spug 模板编码，`502 EMAIL_VERIFICATION_SEND_FAILED` 表示 Spug 未接受发送请求。Spug 的 `202` 只表示已受理，不保证最终送达。
+3. 注册页调用 `POST /auth/register`，提交 `invitationToken`、`email`、`emailVerificationCode`、`displayName` 和至少 10 个字符的 `password`；`phone` 和 `username` 可选。例：
 
    ```json
-   {"invitationToken":"管理员提供的码","displayName":"陈律师","phone":"13800138000","password":"示例登录密码仅供演示"}
+   {"invitationToken":"管理员提供的码","displayName":"陈律师","email":"lawyer@example.org","emailVerificationCode":"153146","phone":"13800138000","password":"示例登录密码仅供演示"}
    ```
 
-3. 成功返回 `201` 和登录令牌。邀请码过期或已用返回 `400 INVITATION_INVALID`。升级前签发的限邮箱邀请码仍需填写原邮箱，否则返回 `400 INVITATION_EMAIL_MISMATCH`。注册失败不会消耗邀请码。
-4. 手机号支持中国大陆 11 位号码和带 `+` 的国际号码。大陆号码统一返回 `+86` 前缀，其他地区使用 `+` 加 7–15 位数字。用户名为 2–32 个字符，可用中文、字母、数字、组合标记、下划线和短横线，至少含一个汉字或其他字母。邮箱和用户名忽略大小写判重。手机号和邮箱只做格式校验，不发送验证码。
-5. 账号信息中的 `email`、`phone` 和 `username` 均为可选字符串。客户端将缺失或 `null` 视为未设置，至少有一个已设置。管理员用户列表也提供这三个字段。重复账号返回 `409 EMAIL_ALREADY_EXISTS`、`PHONE_ALREADY_EXISTS` 或 `USERNAME_ALREADY_EXISTS`。
+4. 成功返回 `201` 和登录令牌。邀请码过期或已用返回 `400 INVITATION_INVALID`；错误、过期或用完尝试次数返回 `400 EMAIL_VERIFICATION_INVALID`。升级前签发的限邮箱邀请码仍需填写原邮箱，否则返回 `400 INVITATION_EMAIL_MISMATCH`。注册失败不会消耗邀请码或正确验证码。
+5. 手机号支持中国大陆 11 位号码和带 `+` 的国际号码。大陆号码统一返回 `+86` 前缀，其他地区使用 `+` 加 7–15 位数字。用户名为 2–32 个字符，可用中文、字母、数字、组合标记、下划线和短横线，至少含一个汉字或其他字母。邮箱和用户名忽略大小写判重。手机号当前只做格式校验，可作为邮箱验证账号的附加登录标识；仅手机号注册暂不开放。
+6. 登录不需要验证码，仍通过 `identifier`（邮箱、手机号或用户名之一）和密码登录。账号响应中的 `email`、`phone` 和 `username` 是可选字段；管理员用户列表也提供这三个字段。重复账号返回 `409 EMAIL_ALREADY_EXISTS`、`PHONE_ALREADY_EXISTS` 或 `USERNAME_ALREADY_EXISTS`。
+
+### 找回密码
+
+1. 忘记密码页面调用 `POST /auth/password-resets`：`{"email":"lawyer@example.org"}`。无论邮箱是否注册、是否在发送冷却期内或 Spug 是否受理，服务端都返回相同的 `202 {"status":"accepted"}`，避免泄露账号信息；已注册且不在冷却期的邮箱会收到 Spug 邮件验证码。
+2. 用户输入 6 位验证码和新密码后调用 `POST /auth/password-resets/confirm`：`{"email":"lawyer@example.org","emailVerificationCode":"153146","newPassword":"新的十位以上密码"}`。验证码 10 分钟有效，每个邮箱 60 秒只能申请一次，错误最多 5 次，成功后立即失效。
+3. 重置成功返回 `200 {"status":"password_reset"}`，所有设备的登录会话立即失效；客户端清除本地令牌并回到登录页。登录仍只需要账号标识和新密码。
+
+验证码发送服务端配置：在 Spug 控制台选择官方邮件验证码模板，把 `/mail/<TEMPLATE_CODE>` 中的模板编码配置为 `JURIONA_SPUG_MAIL_TEMPLATE_CODE`。Compose 部署在 `.env` 中配置；本机部署在 API 进程环境中配置。模板编码是服务端凭据，不要发给 Flutter 客户端。注册验证码表在迁移 `00026_signup_email_verifications.sql` 中创建，密码找回验证码表在 `00027_password_reset_email_verifications.sql` 中创建。
 
 ## 个人设置
 
@@ -85,7 +94,7 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 
 ## 资源接口速查
 
-下表相对于 `/api/v1`。只有登录、刷新和邀请注册允许匿名访问；其余接口都需要 Bearer token。`/admin/*`、`/backups` 和 `/restores` 还要求管理员角色。站点根路径下的 `GET /healthz`、`GET /docs`、`GET /docs/` 和 `GET /openapi.yaml` 无需认证。
+下表相对于 `/api/v1`。登录、刷新、邮箱验证码和邀请注册允许匿名访问；其余接口都需要 Bearer token。`/admin/*`、`/backups` 和 `/restores` 还要求管理员角色。站点根路径下的 `GET /healthz`、`GET /docs`、`GET /docs/` 和 `GET /openapi.yaml` 无需认证。
 
 | 模块 | 接口 |
 | --- | --- |
@@ -93,22 +102,22 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 个人设置 | `PUT /me/email`、`PUT /me/phone`、`PUT /me/username`、`PUT /me/password`、`GET/PUT/DELETE /me/avatar` |
 | 工作台 | `GET /dashboard`、`GET /search` |
 | 常用导航 | `GET/POST /me/navigation`、`PATCH/DELETE /me/navigation/{linkID}`、`PATCH /me/navigation/{linkID}/preferences`、`PUT /me/navigation/order` |
-| 案件 | `GET/POST /cases`、`GET /cases/options`、`GET/PATCH /cases/{caseID}`、`POST /cases/{caseID}/close`、`POST /cases/{caseID}/reopen`、`GET /cases/{caseID}/print` |
+| 案件 | `GET/POST /cases`、`GET /cases/options`、`GET/PATCH/DELETE /cases/{caseID}`、`POST /cases/{caseID}/close`、`POST /cases/{caseID}/reopen`、`GET /cases/{caseID}/print` |
 | 案件数量统计 | `GET /cases/statistics`、`GET /cases/statistics?year=2026` |
-| 事项与当事人 | `GET/POST /cases/{caseID}/matters`、`PATCH /cases/{caseID}/matters/{matterID}`、`GET/POST /cases/{caseID}/parties`、`PATCH /cases/{caseID}/parties/{partyID}` |
+| 事项与当事人 | `GET/POST /cases/{caseID}/matters`、`PATCH/DELETE /cases/{caseID}/matters/{matterID}`、`GET/POST /cases/{caseID}/parties`、`PATCH/DELETE /cases/{caseID}/parties/{partyID}` |
 | 协作 | `GET/POST /cases/{caseID}/collaborators`、`DELETE /cases/{caseID}/collaborators/{userID}` |
-| 客户 | `GET/POST /clients`、`GET/PATCH /clients/{clientID}`、`GET /clients/{clientID}/cases` |
-| 日程与待办 | `GET/POST /calendar-events`、`PATCH /calendar-events/{eventID}`、`GET/POST /tasks`、`PATCH /tasks/{taskID}` |
-| 文档 | `GET/POST /cases/{caseID}/documents`、`GET/PATCH /documents/{documentID}`、`POST /documents/{documentID}/versions`、`GET /documents/{documentID}/content` |
+| 客户 | `GET/POST /clients`、`GET/PATCH/DELETE /clients/{clientID}`、`GET /clients/{clientID}/cases` |
+| 日程与待办 | `GET/POST /calendar-events`、`PATCH/DELETE /calendar-events/{eventID}`、`GET/POST /tasks`、`PATCH/DELETE /tasks/{taskID}` |
+| 文档 | `GET/POST /cases/{caseID}/documents`、`GET/PATCH/DELETE /documents/{documentID}`、`POST /documents/{documentID}/versions`、`GET /documents/{documentID}/content` |
 | 案件材料文件夹 | `GET/POST /cases/{caseID}/document-folders`；上传时在 multipart 表单传可选的 `folderId`，材料列表返回该字段 |
 | 纯聊天 | `GET/POST /ai/chats`、`PATCH/DELETE /ai/chats/{chatID}`、`GET/POST /ai/chats/{chatID}/messages` |
 | Agent 会话与运行 | `GET/POST /ai/sessions`、`POST /ai/sessions/{sessionID}/runs`、`GET /ai/runs/{runID}`、`GET /ai/runs/{runID}/events`、`POST /ai/runs/{runID}/cancel` |
 | AI 配置与记忆 | `GET/PUT /me/ai-profile`、`GET/POST /me/ai-memories`、`DELETE /me/ai-memories/{memoryID}` |
 | 邮箱 | `GET/PUT/DELETE /me/mail-profile`、`GET /mail/messages`、`GET /mail/messages/{sequence}`、`POST /mail/messages/send` |
 | 邮件草稿 | `GET/POST /mail/drafts`、`PATCH /mail/drafts/{draftID}`、`POST /mail/drafts/{draftID}/attachments`、`POST /mail/drafts/{draftID}/send`、`POST /mail/drafts/{draftID}/resolve-sent` |
-| 财务 | `GET/POST /financial-entries`、`PATCH /financial-entries/{entryID}`、`GET /finance/summary` |
+| 财务 | `GET/POST /financial-entries`、`PATCH/DELETE /financial-entries/{entryID}`、`GET /finance/summary` |
 | 法规 | `GET /laws`、`GET /laws/{lawID}`、`POST /laws/{lawID}/download`、`GET /laws/{lawID}/content`、`GET/POST /cases/{caseID}/law-links`；管理员：`POST /admin/laws/sync`、`POST /admin/laws/sync/batch`、`GET /admin/laws/sync/status` |
-| 资讯与模板 | `GET /news`、`GET /templates`、`GET /templates/{templateID}` |
+| 资讯与模板 | `GET /news`；用户：`GET/POST /templates`、`GET/PATCH/DELETE /templates/{templateID}`、`POST /cases/{caseID}/templates/{templateID}/save`；管理员：`GET/POST /admin/templates`、`PATCH/DELETE /admin/templates/{templateID}` |
 | 计算器 | `POST /calculators/{kind}/calculate` |
 | 作业与导出 | `GET/POST /exports`、`GET /exports/{exportID}`、`GET /exports/{exportID}/content`、`GET /jobs/{jobID}` |
 | 转写 | `GET/POST /transcriptions`、`GET/PATCH /transcriptions/{transcriptionID}`、`POST /transcriptions/{transcriptionID}/save` |
@@ -120,7 +129,29 @@ Docker Compose 默认会在 `juriona-secrets` 卷中生成并复用数据库密�
 | 管理员：密钥 | `GET /admin/security/key`、`POST /admin/security/key/rotate` |
 
 - `GET /search`、`GET /laws`、`GET /templates` 支持 `q`；`GET /cases` 支持 `q` 和 `status`。`GET /news` 可按 `date`（YYYY-MM-DD）筛选。
+- 模板正文支持 DOCX 富文本结构：`document.fontFamily`、`fontSize`、`lineSpacing`、`lineNumbers` 和 `paragraphs[].runs[]` 可指定字体、字号、行距、连续行号、段落对齐及段前/段后间距；文本片段可单独设置字体、字号和 `bold`。旧的纯文本 `content` 仍兼容并用默认格式转成 DOCX。管理员在 `/admin/templates` 管理全员预设模板；用户在 `/templates` 创建、编辑和删除自己的私有模板。两类模板都能查看和使用；编辑保存为新的正文版本。有权访问案件的用户把编辑后的 `document` 或 `content` 和 `title` 提交到 `POST /cases/{caseID}/templates/{templateID}/save`，后端生成 `.docx` 案件文档并排队扫描；成功返回 `201` 和 `scanJobId`。
+
+富文书模板示例：
+
+```json
+{
+  "name": "起诉状模板",
+  "document": {
+    "fontFamily": "宋体",
+    "fontSize": 12,
+    "lineSpacing": 150,
+    "lineNumbers": true,
+    "paragraphs": [
+      {"alignment":"center","spacingAfter":12,"runs":[{"text":"民事起诉状","fontFamily":"黑体","fontSize":18,"bold":true}]},
+      {"spacingAfter":6,"runs":[{"text":"原告：张三"},{"text":"\n被告：李四"}]}
+    ]
+  }
+}
+```
+
+段前/段后间距范围为 0–72 磅，字号为 8–72 磅，行距为 50%–300%。`lineNumbers` 使用 Word 节设置的连续行号。
 - 更新案件、客户时可只提交变化的字段，例如 `PATCH /cases/{caseID}` 发送 `{"stage":"intake"}`。省略字段保留原值；案件标题和客户名称不能改成空白。填写账号或客户邮箱时使用单个邮箱地址。
+- 删除资源成功统一返回 `204`。案件仅所有者可删除；客户和流水仅本人可删；当事人和办理事项仅案件所有者可删；文档由上传者或案件所有者删除；协作日程和待办可由有权访问案件的成员删除。案件、客户、文档和流水使用软删除，列表、详情、汇总和新生成的导出不再显示；当事人、办理事项、日程和待办直接删除。重复删除或无权访问返回 `404`。删除后刷新对应列表和工作台。
 - 案件所有者调用 `POST /cases/{caseID}/close` 结案，调用 `POST /cases/{caseID}/reopen` 重新办理，两者均无需请求体。重新办理后 `status` 恢复为 `active`，`closedAt` 清空，`stage` 保留原值。列表和详情都返回 `closedAt`。仅在本人拥有且 `status == "closed"` 时展示重新办理按钮。非所有者返回 `404`，状态不符返回 `409 CASE_NOT_CLOSED`，成功后刷新案件和工作台。
 - 授权协作者时，`POST /cases/{caseID}/collaborators` 可发送 `{"identifier":"陈律师","canDownloadDocuments":false}`。支持与登录相同的账号字段。协作者列表中的邮箱可为空，不返回手机号。
 - 日程使用 `startsAt`、`endsAt` 和 `dueDate`，待办使用 `dueAt`。更新日程时也会结合原有时间校验，结束早于开始返回 `400 INVALID_TIME_RANGE`。

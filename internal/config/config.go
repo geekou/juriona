@@ -42,6 +42,7 @@ type Config struct {
 	InitialLawyerEmail        string
 	InitialLawyerPasswordFile string
 	FLKEnabled                bool
+	SpugMailTemplateCode      string
 }
 
 func Load() (Config, error) {
@@ -83,6 +84,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("JURIONA_FLK_ENABLED must be a boolean")
 	}
+	spugMailTemplateCode := strings.TrimSpace(os.Getenv("JURIONA_SPUG_MAIL_TEMPLATE_CODE"))
+	if spugMailTemplateCode != "" && (len(spugMailTemplateCode) > 128 || strings.ContainsAny(spugMailTemplateCode, `/\\?#`)) {
+		return Config{}, fmt.Errorf("JURIONA_SPUG_MAIL_TEMPLATE_CODE is invalid")
+	}
 
 	return Config{
 		HTTPAddr:                  envString("JURIONA_HTTP_ADDR", ":9852"),
@@ -109,6 +114,7 @@ func Load() (Config, error) {
 		InitialLawyerEmail:        envString("JURIONA_INITIAL_LAWYER_EMAIL", "lawyer@juriona.local"),
 		InitialLawyerPasswordFile: envString("JURIONA_INITIAL_LAWYER_PASSWORD_FILE", "./data/initial-lawyer.secret"),
 		FLKEnabled:                flkEnabled,
+		SpugMailTemplateCode:      spugMailTemplateCode,
 	}, nil
 }
 
